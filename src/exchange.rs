@@ -1,6 +1,6 @@
 //! Нейтральная граница fb-layout/1. Рабочая геометрия нормализуется до 0,01 мм.
 use crate::api::{ApiFailure, Beam, BeamGeometry, LayoutRequest, Volume};
-use crate::layout::Profile;
+use crate::layout_model::Profile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -92,6 +92,17 @@ pub struct ExchangeBeam {
     pub height_direction: [f64; 3],
 }
 
+impl ExchangeBeam {
+    fn has_sloped_axis(&self) -> bool {
+        crate::effective_geometry::inclined(
+            std::array::from_fn(|i| {
+                crate::precision::mm(self.end_mm[i]) - crate::precision::mm(self.start_mm[i])
+            }),
+            [0.0; 2],
+        )
+    }
+}
+
 fn error(code: &str, message: &str, id: Option<&str>) -> ApiFailure {
     ApiFailure::new(code, message, id.map(str::to_owned))
 }
@@ -112,16 +123,24 @@ impl AxisPrism {
         normalized.start_xy_mm = normalized.start_xy_mm.map(crate::precision::mm);
         normalized.end_xy_mm = normalized.end_xy_mm.map(crate::precision::mm);
         for value in [
-            &mut normalized.bottom_start_mm, &mut normalized.bottom_end_mm,
-            &mut normalized.top_start_mm, &mut normalized.top_end_mm,
-            &mut normalized.left_thickness_mm, &mut normalized.right_thickness_mm,
+            &mut normalized.bottom_start_mm,
+            &mut normalized.bottom_end_mm,
+            &mut normalized.top_start_mm,
+            &mut normalized.top_end_mm,
+            &mut normalized.left_thickness_mm,
+            &mut normalized.right_thickness_mm,
         ] {
             *value = crate::precision::mm(*value);
         }
         normalized.convert_normalized(id, purpose, opening)
     }
 
-    fn convert_normalized(&self, id: &str, purpose: i32, opening: &str) -> Result<Volume, ApiFailure> {
+    fn convert_normalized(
+        &self,
+        id: &str,
+        purpose: i32,
+        opening: &str,
+    ) -> Result<Volume, ApiFailure> {
         let values = [
             self.start_xy_mm[0],
             self.start_xy_mm[1],
@@ -138,8 +157,7 @@ impl AxisPrism {
             || self.start_xy_mm == self.end_xy_mm
             || self.top_start_mm < self.bottom_start_mm
             || self.top_end_mm < self.bottom_end_mm
-            || (self.top_start_mm == self.bottom_start_mm
-                && self.top_end_mm == self.bottom_end_mm)
+            || (self.top_start_mm == self.bottom_start_mm && self.top_end_mm == self.bottom_end_mm)
             || self.left_thickness_mm < 0.0
             || self.right_thickness_mm < 0.0
             || self.left_thickness_mm + self.right_thickness_mm <= 0.0
@@ -191,18 +209,31 @@ impl ExchangeRequest {
     }
 
     pub fn to_layout_request(&self) -> Result<LayoutRequest, ApiFailure> {
-        if self.format != "fb-layout/1" || !matches!(self.kind.as_str(),"layout_request"|"blocks_layout_request"|"lamella_layout_request") {
+        if self.format != "fb-layout/1"
+            || !matches!(
+                self.kind.as_str(),
+                "layout_request" | "blocks_layout_request" | "lamella_layout_request"
+            )
+        {
             return Err(error(
                 "UNSUPPORTED_VERSION",
                 "Ожидается запрос fb-layout/1",
                 None,
             ));
         }
-        if self.kind!="lamella_layout_request"&&self.model.saved_blocks.is_some() {
-            return Err(error("INVALID_EXCHANGE","saved_blocks допустимы только при отдельной раскладке ламелей",None));
+        if self.kind != "lamella_layout_request" && self.model.saved_blocks.is_some() {
+            return Err(error(
+                "INVALID_EXCHANGE",
+                "saved_blocks допустимы только при отдельной раскладке ламелей",
+                None,
+            ));
         }
-        if self.kind=="lamella_layout_request"&&self.model.saved_blocks.is_none() {
-            return Err(error("INVALID_EXCHANGE","Для отдельной раскладки ламелей требуется массив saved_blocks",None));
+        if self.kind == "lamella_layout_request" && self.model.saved_blocks.is_none() {
+            return Err(error(
+                "INVALID_EXCHANGE",
+                "Для отдельной раскладки ламелей требуется массив saved_blocks",
+                None,
+            ));
         }
         if !valid_id(&self.request_id)
             || self.snapshot_hash.len() != 64
@@ -249,7 +280,13 @@ impl ExchangeRequest {
             .iter()
             .map(|w| w.id.as_str())
             .chain(self.model.openings.iter().map(|o| o.id.as_str()))
-            .chain(self.model.beams.iter().map(|b| b.id.as_str()))
+            .chain(
+                self.model
+                    .beams
+                    .iter()
+                    .filter(|b| !b.has_sloped_axis())
+                    .map(|b| b.id.as_str()),
+            )
         {
             if !valid_id(id) || !ids.insert(id) {
                 return Err(error(
@@ -278,8 +315,15 @@ impl ExchangeRequest {
                     ))
                 }
             };
-            walls.push(wall.volume.convert(&wall.id, purpose,
-                if wall.purpose == "fb_console" { "CONSOLE" } else { "" })?);
+            walls.push(wall.volume.convert(
+                &wall.id,
+                purpose,
+                if wall.purpose == "fb_console" {
+                    "CONSOLE"
+                } else {
+                    ""
+                },
+            )?);
         }
         let mut openings = Vec::new();
         for opening in &self.model.openings {
@@ -316,7 +360,7 @@ impl ExchangeRequest {
             openings.push(volume);
         }
         let mut beams = Vec::new();
-        for beam in &self.model.beams {
+        for beam in self.model.beams.iter().filter(|b| !b.has_sloped_axis()) {
             let axis: [f64; 3] = std::array::from_fn(|i| beam.end_mm[i] - beam.start_mm[i]);
             let length = axis.iter().map(|v| v * v).sum::<f64>().sqrt();
             let norm = beam.height_direction.iter().map(|v| v * v).sum::<f64>();
@@ -346,13 +390,23 @@ impl ExchangeRequest {
                     Some(&beam.id),
                 ));
             }
+            if crate::effective_geometry::inclined(
+                [axis[0], axis[1], 0.0],
+                [beam.height_direction[0], beam.height_direction[1]],
+            ) {
+                continue;
+            }
             let mut beam = beam.clone();
             beam.start_mm = beam.start_mm.map(crate::precision::mm);
             beam.end_mm = beam.end_mm.map(crate::precision::mm);
             beam.width_mm = crate::precision::mm(beam.width_mm);
             beam.height_mm = crate::precision::mm(beam.height_mm);
             if beam.start_mm == beam.end_mm || beam.width_mm <= 0.0 || beam.height_mm <= 0.0 {
-                return Err(error("INVALID_BEAM_FRAME", "Балка вырождается на сетке 0,01 мм", Some(&beam.id)));
+                return Err(error(
+                    "INVALID_BEAM_FRAME",
+                    "Балка вырождается на сетке 0,01 мм",
+                    Some(&beam.id),
+                ));
             }
             beams.push(Beam {
                 guid: beam.id.clone(),
@@ -513,11 +567,9 @@ pub fn from_layout_request(
 }
 
 fn result_envelope(request: &ExchangeRequest) -> Value {
-    let mut result = json!({"format":"fb-layout/1", "kind":"layout_result", "request_id":request.request_id,
+    json!({"format":"fb-layout/1", "kind":"layout_result", "request_id":request.request_id,
         "snapshot_hash":request.snapshot_hash, "coordinate_system":request.coordinate_system,
-        "profile":request.profile, "catalog":request.catalog, "scope":request.scope});
-    crate::precision::normalize_result(&mut result);
-    result
+        "profile":request.profile, "catalog":request.catalog, "scope":request.scope})
 }
 pub fn success_result(
     request: &ExchangeRequest,
@@ -526,8 +578,8 @@ pub fn success_result(
 ) -> Value {
     let mut result = result_envelope(request);
     result["status"] = json!("success");
-    result["blocks"] = json!(blocks);
-    result["beam_adjustments"] = json!(beam_adjustments);
+    result["blocks"] = Value::Array(blocks);
+    result["beam_adjustments"] = Value::Array(beam_adjustments);
     crate::precision::normalize_result(&mut result);
     result
 }
@@ -539,7 +591,7 @@ pub fn success_result_with_warnings(
 ) -> Value {
     let mut result = success_result(request, blocks, beam_adjustments);
     if !warnings.is_empty() {
-        result["warnings"] = json!(warnings.iter().map(diagnostic_value).collect::<Vec<_>>());
+        result["warnings"] = Value::Array(warnings.iter().map(diagnostic_value).collect());
     }
     result
 }
@@ -564,7 +616,8 @@ pub fn failure_result(request: &ExchangeRequest, diagnostics: &[ApiFailure]) -> 
     result["diagnostics"] = if values.is_empty() {
         json!([{"code":"EMPTY_DIAGNOSTICS","message":"Причина отказа не передана","source_ids":[]}])
     } else {
-        json!(values)
+        Value::Array(values)
     };
+    crate::precision::normalize_result(&mut result);
     result
 }

@@ -148,15 +148,23 @@ fn push_face(mesh: &mut Mesh, points: Vec<[f64; 3]>) {
 /// Округление тела сохраняет общие вершины и удаляет схлопнувшиеся грани.
 /// Простая замена координат оставляет разные индексы у одной точки.
 pub fn quantized(mesh: &Mesh) -> Mesh {
-    let mut result = Mesh { vertices: Vec::new(), faces: Vec::new() };
+    let mut result = Mesh {
+        vertices: Vec::new(),
+        faces: Vec::new(),
+    };
     for face in &mesh.faces {
-        push_face(&mut result, face.iter().map(|&i| {
-            mesh.vertices[i].map(crate::precision::mm)
-        }).collect());
+        push_face(
+            &mut result,
+            face.iter()
+                .map(|&i| mesh.vertices[i].map(crate::precision::mm))
+                .collect(),
+        );
     }
     let mut used = vec![false; result.vertices.len()];
     for face in &result.faces {
-        for &i in face { used[i] = true; }
+        for &i in face {
+            used[i] = true;
+        }
     }
     let mut remap = vec![0; used.len()];
     let mut vertices = Vec::new();
@@ -167,7 +175,9 @@ pub fn quantized(mesh: &Mesh) -> Mesh {
         }
     }
     for face in &mut result.faces {
-        for i in face { *i = remap[*i]; }
+        for i in face {
+            *i = remap[*i];
+        }
     }
     result.vertices = vertices;
     result
@@ -313,11 +323,18 @@ mod tests {
     fn quantized_sloping_lamella_welds_collapsed_edge_and_stays_closed() {
         let blank = box_mesh([-96.5, 1944.28, 4032.0], AXES, [15.0, 615.72, 63.0]);
         let slope = 63.0 / 142.26;
-        let clipped = clip(&blank, &Plane {
-            normal: [0.0, -slope, 1.0],
-            offset: 4032.002 - slope * 1944.28,
-        }).unwrap();
-        assert!(clipped.vertices.len() > 8, "Срез должен создать короткое ребро");
+        let clipped = clip(
+            &blank,
+            &Plane {
+                normal: [0.0, -slope, 1.0],
+                offset: 4032.002 - slope * 1944.28,
+            },
+        )
+        .unwrap();
+        assert!(
+            clipped.vertices.len() > 8,
+            "Срез должен создать короткое ребро"
+        );
         let rounded = quantized(&clipped);
         assert_eq!(rounded.vertices.len(), 8);
         assert_eq!(rounded.faces.len(), 6);

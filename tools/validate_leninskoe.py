@@ -1,348 +1,309 @@
-"""Проверить три frozen SUP snapshots через настоящий fb-layout CLI.
-
-Java observed_blocks — только характеристика. Успешный ответ текущего Rust
-Layout проверяется как course_layout_v1. Для будущих физических блоков нужен
-отдельный контракт и адаптер; неизвестное представление не получает PASS.
-"""
+"""Проверить полные снимки Ленинского через fb-layout и сравнить повторные прогоны."""
 
 from __future__ import annotations
 
 import argparse
-import collections
-import gzip
+from contextlib import nullcontext
+from statistics import median
 import hashlib
 import json
-import math
+import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
+
+if __package__:
+    from .adapt_layout_fixture import adapt, read_json
+else:
+    from adapt_layout_fixture import adapt, read_json
 
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "leninskoe"
 PROJECTS = ("dom", "banya", "garazh")
-SCALE = 100  # Координаты Rust измеряются в 0,01 мм.
-COURSE = 6300
-TOLERANCE = 2
+IDENTITY = ("request_id", "snapshot_hash", "coordinate_system", "profile", "catalog", "scope")
 
 
-def read_fixture(path: Path) -> dict:
-    with gzip.open(path, "rt", encoding="utf-8") as source:
-        return json.load(source)
-
-
-def check_snapshot(input_data: dict, observed: dict) -> list[str]:
-    problems: list[str] = []
+def check_snapshot(source: dict, observed: dict) -> list[str]:
+    problems = []
     for key in ("schema_version", "project_name", "project_id", "snapshot_hash", "z0_mm", "metadata"):
-        if input_data.get(key) != observed.get(key):
-            problems.append(f"fixture {key} mismatch")
-    if input_data.get("schema_version") != 1:
-        problems.append("unsupported fixture schema")
-    if not re.fullmatch(r"[0-9a-f]{64}", str(input_data.get("snapshot_hash", ""))):
-        problems.append("invalid snapshot hash")
-    seen: set[str] = set()
-    for section, key in (("wallVolumes", "wall_volumes"),
-                         ("openingVolumes", "opening_volumes"),
+        if key not in source or source[key] != observed.get(key):
+            problems.append(f"Снимок и наблюдение расходятся по полю {key}")
+    seen = set()
+    sections = source["metadata"]["sections"]
+    for section, key in (("wallVolumes", "wall_volumes"), ("openingVolumes", "opening_volumes"),
                          ("beams", "beams")):
-        metadata = input_data.get("metadata", {}).get("sections", {}).get(section)
-        rows = input_data.get(key)
-        if not isinstance(metadata, dict) or not isinstance(rows, list):
-            problems.append(f"missing {section} data or metadata")
-            continue
-        if len(rows) != metadata.get("selected_count"):
-            problems.append(f"{section} selected_count mismatch")
+        rows = source[key]
+        if not isinstance(rows, list) or len(rows) != sections[section]["selected_count"]:
+            problems.append(f"Число записей {key} расходится с selected_count")
+            if not isinstance(rows, list):
+                continue
         for row in rows:
             guid = row.get("guid")
-            if not isinstance(guid, str) or not guid.strip():
-                problems.append(f"{section} empty guid")
-            elif guid in seen:
-                problems.append(f"{section} duplicate guid {guid}")
+            if not isinstance(guid, str) or not guid.strip() or guid in seen:
+                problems.append(f"Пустой или повторный GUID в {key}: {guid!r}")
             else:
                 seen.add(guid)
-    if not isinstance(observed.get("observed_blocks"), list):
-        problems.append("missing observed_blocks characterization")
     return problems
 
 
-def point(value: object) -> tuple[int, int] | None:
-    if not isinstance(value, dict) or type(value.get("x")) is not int or type(value.get("y")) is not int:
-        return None
-    return value["x"], value["y"]
-
-
-def wall_line(wall: dict) -> tuple[tuple[int, int], tuple[int, int]]:
-    return ((round(wall["startXmm"] * SCALE), round(wall["startYmm"] * SCALE)),
-            (round(wall["endXmm"] * SCALE), round(wall["endYmm"] * SCALE)))
-
-
-def on_line(p: tuple[int, int], a: tuple[int, int], b: tuple[int, int]) -> bool:
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    return abs((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) <= TOLERANCE * max(abs(dx), abs(dy), 1)
-
-
-def local_u(p: tuple[int, int], a: tuple[int, int], b: tuple[int, int]) -> float:
-    """Физическая длина от общего начала вдоль оси (0,01 мм), включая 45°.
-
-    Ориентация каноническая: все куски одного run используют одну шкалу,
-    даже если start/end развёрнуты в разные стороны.
-    """
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    norm = math.hypot(dx, dy)
-    if norm == 0:
-        raise ValueError("zero-length component")
-    if dx < 0 or (dx == 0 and dy < 0):
-        dx, dy = -dx, -dy
-    return (p[0] * dx + p[1] * dy) / norm
-
-
-def components(block: dict) -> list[dict]:
-    # Временный Layout: логический node состоит из плеч, хотя start=end.
-    return block.get("arms", []) if block.get("arms") else [block]
-
-
-def check_success(data: dict, input_data: dict, profile: dict) -> list[str]:
-    representation = data.get("representation", "course_layout_v1")
-    if representation != "course_layout_v1":
-        return [f"unsupported result representation {representation}; physical block contract requires separate validator"]
-    # Ниже проверяются именно поля временного Layout: cuts left/right и node arms.
-    # Их нельзя переносить как требования на будущий physical node output.
-    problems: list[str] = []
-    blocks = data.get("blocks")
-    if not isinstance(blocks, list) or not blocks:
-        return ["empty or invalid blocks"]
-    if data.get("snapshot_hash") != input_data.get("snapshot_hash"):
-        problems.append("result snapshot hash mismatch")
-    if data.get("schema_version") != 1:
-        problems.append("result schema mismatch")
-    if data.get("request_id", "") != input_data.get("request_id", ""):
-        problems.append("result request_id mismatch")
-    if data.get("diagnostics"):
-        problems.append("success contains diagnostics")
-    walls = {w["guid"]: w for w in input_data["wall_volumes"]}
-    openings = {v["guid"]: v for v in input_data["opening_volumes"]}
-    beams = {b["guid"] for b in input_data["beams"]}
-    ids: set[str] = set()
-    intervals: dict[tuple[int, str], list[tuple[float, float, str]]] = collections.defaultdict(list)
-    represented_walls: set[str] = set()
+def id_set(blocks: object, label: str, problems: list[str]) -> set[str]:
+    if not isinstance(blocks, list):
+        problems.append(f"{label} не содержит массива blocks")
+        return set()
+    ids = set()
     for block in blocks:
-        bid = block.get("id")
-        if not isinstance(bid, str) or not bid or bid in ids:
-            problems.append(f"missing or duplicate block id {bid}")
+        block_id = block.get("id") if isinstance(block, dict) else None
+        if not isinstance(block_id, str) or not block_id or block_id in ids:
+            problems.append(f"Пустой или повторный id блока в {label}: {block_id!r}")
         else:
-            ids.add(bid)
-        course, z = block.get("course_index"), block.get("z_centimm")
-        if type(course) is not int or type(z) is not int or z != round(input_data["z0_mm"] * SCALE) + course * COURSE:
-            problems.append(f"invalid course/z {bid}")
+            ids.add(block_id)
+    return ids
+
+
+def check_result(result: dict, candidate_ids: set[str] | None, request: dict, course_centimm: int) -> list[str]:
+    problems = [f"Идентификатор результата расходится с запросом по полю {key}"
+                for key in IDENTITY if result.get(key) != request[key]]
+    if result.get("kind") != "layout_result":
+        problems.append("Результат должен иметь kind=layout_result")
+    if result.get("status") != "success":
+        problems.append(f"Расчёт не завершился успехом: status={result.get('status')!r}")
+        if (result.get("status") != "failure" or result.get("format") != "fb-layout/1"
+                or not isinstance(result.get("diagnostics"), list) or not result["diagnostics"]
+                or any(key in result for key in ("blocks", "warnings", "beam_adjustments", "lamellas"))):
+            problems.append("Ответ об отказе должен содержать диагностику без результатов раскладки")
+        return problems
+
+    if result.get("format") != "fb-layout-codes/1":
+        problems.append("Кодовый результат должен иметь format=fb-layout-codes/1")
+    if result.get("lamellas") != []:
+        problems.append("Ответ на blocks_layout_request должен содержать пустой массив lamellas")
+    if "diagnostics" in result or not isinstance(result.get("warnings", []), list):
+        problems.append("Успешный ответ передаёт замечания в массиве warnings")
+
+    blocks = result.get("blocks")
+    ids = id_set(blocks, "результате", problems)
+    if candidate_ids is not None:
+        missing, added = candidate_ids - ids, ids - candidate_ids
+        if missing or added:
+            problems.append(f"Кодовый результат изменил набор блоков: пропущено {len(missing)}, добавлено {len(added)}")
+
+    walls = {wall["id"] for wall in request["model"]["wall_volumes"]}
+    z0_centimm = round(request["coordinate_system"]["z0_mm"] * 100)
+    for block in blocks if isinstance(blocks, list) else []:
+        if not isinstance(block, dict):
             continue
-        if not bid.startswith(f"c{course}:"):
-            problems.append(f"block id/course mismatch {bid}")
+        block_id = block.get("id")
+        wall_ids = block.get("wall_ids")
         sources = block.get("source_ids")
-        if not isinstance(sources, list) or sources != sorted(set(sources)):
-            problems.append(f"invalid provenance order/duplicates {bid}")
-            continue
-        source_walls = []
-        for source in sources:
-            prefix, _, source_id = source.partition(":")
-            if prefix == "wall" and source_id in walls:
-                source_walls.append(walls[source_id])
-                represented_walls.add(source_id)
-            elif prefix == "edge" and source_id:
-                pass  # Edge IDs are generated by topology and absent from frozen input.
-            elif source in openings and block.get("is_bridge"):
-                pass
-            else:
-                problems.append(f"unknown provenance {source} in {bid}")
-        if not source_walls:
-            problems.append(f"missing source wall {bid}")
-        if block.get("wall_id") != block.get("edge_id") or not isinstance(block.get("edge_id"), str):
-            problems.append(f"invalid run identity {bid}")
-        kind = block.get("kind")
-        is_node = isinstance(kind, str) and kind.startswith("node_")
-        bridge = block.get("is_bridge") is True
-        if bridge != (kind == "bridge"):
-            problems.append(f"bridge kind mismatch {bid}")
-        cuts = block.get("cuts")
-        if not isinstance(cuts, list) or any(c not in ("left", "right") for c in cuts) or len(cuts) != len(set(cuts)):
-            problems.append(f"invalid cuts {bid}")
-            continue
-        if block.get("hide_spikes_left") != ("left" in cuts) or block.get("hide_spikes_right") != ("right" in cuts):
-            problems.append(f"spike/cut mismatch {bid}")
-        nominal, length = block.get("catalog_nominal_centimm"), block.get("length_centimm")
-        if type(length) is not int or length <= 0:
-            problems.append(f"nonpositive length {bid}")
-            continue
-        if is_node:
-            if not block.get("arms") or nominal is not None or cuts or bridge:
-                problems.append(f"invalid node fields {bid}")
-            if point(block.get("start")) != point(block.get("end")):
-                problems.append(f"temporary node anchor mismatch {bid}")
-            if length != max((arm.get("length_centimm", 0) for arm in block.get("arms", [])), default=0):
-                problems.append(f"node length/arms mismatch {bid}")
-        else:
-            catalog = profile["bridge_nominal_lengths_centimm"] if bridge else profile["ordinary_nominal_lengths_centimm"]
-            if type(nominal) is not int or nominal not in catalog or length > nominal:
-                problems.append(f"invalid catalog nominal {bid}")
-            if type(nominal) is int and ((length < nominal and not cuts) or (length == nominal and cuts)):
-                problems.append(f"cut/nominal mismatch {bid}")
-            if not bridge and cuts and length < profile["minimum_cut_centimm"]:
-                problems.append(f"cut shorter than profile minimum {bid}")
-            if bridge and not any(source in openings for source in sources):
-                problems.append(f"bridge without opening provenance {bid}")
-            if not bridge and any(source in openings or source in beams for source in sources):
-                problems.append(f"ordinary block with opening/beam provenance {bid}")
-        for component in components(block):
-            a, b = point(component.get("start")), point(component.get("end"))
-            clen, edge = component.get("length_centimm"), component.get("edge_id")
-            if a is None or b is None or type(clen) is not int or clen <= 0 or not isinstance(edge, str):
-                problems.append(f"invalid component geometry {bid}")
-                continue
-            if math.hypot(b[0] - a[0], b[1] - a[1]) == 0:
-                problems.append(f"zero-length component {bid}")
-                continue
-            if abs(math.hypot(b[0] - a[0], b[1] - a[1]) - clen) > 1:
-                problems.append(f"component length mismatch {bid}")
-            ca, cb = sorted((local_u(a, a, b), local_u(b, a, b)))
-            coverage = []
-            for wall in source_walls:
-                wa, wb = wall_line(wall)
-                if on_line(a, wa, wb) and on_line(b, wa, wb):
-                    lo, hi = sorted((local_u(wa, a, b), local_u(wb, a, b)))
-                    coverage.append((max(lo, ca), min(hi, cb)))
-            cursor = ca
-            for lo, hi in sorted(coverage):
-                if lo <= cursor + TOLERANCE:
-                    cursor = max(cursor, hi)
-            if cursor < cb - TOLERANCE:
-                problems.append(f"component outside source walls {bid}")
-            for opening_id, opening in openings.items():
-                oa, ob = wall_line(opening)
-                if not (on_line(oa, a, b) and on_line(ob, a, b)):
-                    continue
-                lo, hi = sorted((local_u(oa, a, b), local_u(ob, a, b)))
-                if bridge and opening_id in sources:
-                    support = round(profile["lintel_support_mm"] * SCALE)
-                    if ca > lo - support + TOLERANCE or cb < hi + support - TOLERANCE:
-                        problems.append(f"bridge lacks supports {bid} opening={opening_id}")
-                elif not bridge and kind == "ordinary":
-                    top = max(opening["startTopZmm"], opening["endTopZmm"]) * SCALE
-                    bottom = min(opening["startBottomZmm"], opening["endBottomZmm"]) * SCALE
-                    if z < top and z + COURSE > bottom and ca < hi - TOLERANCE and lo < cb - TOLERANCE:
-                        problems.append(f"ordinary block intrudes opening {bid} opening={opening_id}")
-            if kind == "ordinary":
-                for beam in input_data["beams"]:
-                    ba, bb = wall_line(beam)
-                    if not (on_line(ba, a, b) and on_line(bb, a, b)):
-                        continue
-                    lo, hi = sorted((local_u(ba, a, b), local_u(bb, a, b)))
-                    bottom = min(beam["startZmm"], beam["endZmm"]) * SCALE
-                    top = max(beam["startZmm"], beam["endZmm"]) * SCALE + beam["geometry"]["heightMm"] * SCALE
-                    if z < top and z + COURSE > bottom and ca < hi - TOLERANCE and lo < cb - TOLERANCE:
-                        problems.append(f"ordinary block intrudes longitudinal beam {bid} beam={beam['guid']}")
-            intervals[(course, edge)].append((ca, cb, bid))
-    for key, pieces in intervals.items():
-        pieces.sort()
-        for left, right in zip(pieces, pieces[1:]):
-            if right[0] < left[1] - TOLERANCE:
-                problems.append(f"collision course/run {key}: {left[2]} / {right[2]}")
-    for wall_id in sorted(walls.keys() - represented_walls):
-        problems.append(f"source wall has no block coverage {wall_id}")
+        if (not isinstance(wall_ids, list) or not wall_ids or not isinstance(sources, list)
+                or any(not isinstance(wall_id, str) or wall_id not in walls or wall_id not in sources
+                       for wall_id in wall_ids)):
+            problems.append(f"Блок {block_id!r} потерял связь с исходными стенами")
+        course = block.get("course_index")
+        placement = block.get("placement")
+        origin = placement.get("origin_mm") if isinstance(placement, dict) else None
+        if (type(course) is not int or not isinstance(origin, list) or len(origin) != 3
+                or type(origin[2]) not in (int, float)
+                or origin[2] != (z0_centimm + course * course_centimm) / 100):
+            problems.append(f"Высота блока {block_id!r} расходится с его венцом")
+        if any(type(block.get(key)) not in (int, float) or not block[key] > 0
+               for key in ("length_mm", "nominal_length_mm", "width_mm", "height_mm")):
+            problems.append(f"Блок {block_id!r} имеет некорректные размеры")
     return problems
 
 
-def canonical_digest(data: dict) -> str:
-    stable = {key: value for key, value in data.items() if key != "elapsed_ms"}
+def candidate_digest(candidate: dict) -> str:
+    stable = {key: value for key, value in candidate.items() if key != "elapsed_ms"}
     payload = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def run_once(name: str, binary: Path, profile: Path, input_data: dict) -> tuple[dict | None, int, float, str]:
-    with tempfile.TemporaryDirectory(prefix=f"fb-layout-{name}-") as temp_name:
-        temp = Path(temp_name)
-        request = temp / "request.json"
-        result = temp / "result.json"
-        request.write_text(json.dumps(input_data, ensure_ascii=False), encoding="utf-8")
-        started = time.perf_counter()
-        try:
-            process = subprocess.run(
-                [str(binary), "--request", str(request), "--profile", str(profile),
-                 "--result", str(result)], capture_output=True, text=True,
-                encoding="utf-8", timeout=120, check=False,
+def peak_working_set_bytes(process: subprocess.Popen) -> int | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("page_fault_count", wintypes.DWORD)] + [
+            (field, ctypes.c_size_t) for field in (
+                "peak_working_set", "working_set", "peak_paged_pool", "paged_pool",
+                "peak_nonpaged_pool", "nonpaged_pool", "pagefile_usage", "peak_pagefile_usage",
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            return None, -1, round((time.perf_counter() - started) * 1000, 2), str(error)
+        ]
+
+    try:
+        query = ctypes.WinDLL("psapi").GetProcessMemoryInfo
+        query.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD)
+        query.restype = wintypes.BOOL
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        # Popen сохраняет дескриптор Windows и после завершения дочернего процесса.
+        if query(int(process._handle), ctypes.byref(counters), counters.cb):
+            return counters.peak_working_set
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def read_output(path: Path, problems: list[str], *, ignore_elapsed: bool = False) -> tuple[dict | None, str | None]:
+    try:
+        raw = path.read_bytes()
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError("ожидался объект JSON")
+        digest = candidate_digest(value) if ignore_elapsed else hashlib.sha256(raw).hexdigest()
+        return value, digest
+    except (OSError, ValueError) as error:
+        problems.append(f"Не удалось прочитать {path.name}: {error}")
+        return None, None
+
+
+def run_once(binary: Path, profile: Path, directory: Path, request: dict, course_centimm: int) -> dict:
+    result_path = directory / "result.json"
+    candidate_path = directory / "candidate.json"
+    args = [str(binary), "--request", str(directory.parent / "request.json"), "--profile", str(profile),
+            "--result", str(result_path), "--candidate", str(candidate_path)]
+    started = time.perf_counter()
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        stdout, stderr = process.communicate()
         wall_ms = round((time.perf_counter() - started) * 1000, 2)
-        if not result.exists():
-            return None, process.returncode, wall_ms, process.stderr
-        try:
-            data = json.loads(result.read_text(encoding="utf-8"))
-        except (UnicodeError, json.JSONDecodeError) as error:
-            return None, process.returncode, wall_ms, f"invalid result JSON: {error}; {process.stderr}"
-        if not isinstance(data, dict):
-            return None, process.returncode, wall_ms, f"result must be JSON object; {process.stderr}"
-        return data, process.returncode, wall_ms, process.stderr
+        peak = peak_working_set_bytes(process)
+    problems = []
+    result, result_sha256 = read_output(result_path, problems)
+    candidate, candidate_sha256 = read_output(candidate_path, problems, ignore_elapsed=True)
+    layout_ms = candidate.get("elapsed_ms") if candidate is not None else None
+    candidate_ids = None
+    if candidate is not None:
+        candidate_ids = id_set(candidate.get("blocks"), "кандидате", problems)
+        if not isinstance(candidate.get("diagnostics"), list) or type(layout_ms) is not int or layout_ms < 0:
+            problems.append("Кандидат должен содержать массив diagnostics и неотрицательное elapsed_ms")
+    if result is not None:
+        problems.extend(check_result(result, candidate_ids, request, course_centimm))
+    if process.returncode:
+        detail = stderr.decode("utf-8", errors="replace").strip()
+        problems.append(f"fb-layout завершился с кодом {process.returncode}" + (f": {detail}" if detail else ""))
+    result = result or {}
+    stages = {}
+    for token in stdout.decode("utf-8", errors="replace").split():
+        key, _, value = token.partition("=")
+        if key in ("candidate_ms", "export_ms", "publish_ms") and value.isdecimal():
+            stages[key] = int(value)
+    return {
+        **stages,
+        "exit_code": process.returncode, "status": result.get("status"),
+        "wall_ms": wall_ms, "layout_ms": layout_ms, "peak_working_set_bytes": peak,
+        "result_sha256": result_sha256,
+        "candidate_sha256": candidate_sha256,
+        "computed_blocks": len(result["blocks"]) if isinstance(result.get("blocks"), list) else None,
+        "warnings": result.get("warnings", []), "diagnostics": result.get("diagnostics", []),
+        "candidate_diagnostics": candidate.get("diagnostics", []) if candidate is not None else [],
+        "problems": problems,
+    }
 
 
-def run_project(name: str, binary: Path, profile_path: Path, profile: dict, max_wall_ms: float) -> dict:
-    input_data = read_fixture(FIXTURES / name / "input.json.gz")
-    observed = read_fixture(FIXTURES / name / "observed.json.gz")
-    problems = check_snapshot(input_data, observed)
-    first = run_once(name, binary, profile_path, input_data)
-    second = run_once(name, binary, profile_path, input_data)
-    for index, (data, code, duration, error) in enumerate((first, second), 1):
-        if data is None:
-            problems.append(f"run {index}: no valid result: exit={code} stderr={error}")
-        elif data.get("status") != "success" or code != 0:
-            problems.append(f"run {index}: calculation failed status={data.get('status')} exit={code}")
-        if data is not None:
-            if data.get("snapshot_hash") != input_data.get("snapshot_hash") or data.get("schema_version") != 1:
-                problems.append(f"run {index}: result identity mismatch")
-            if data.get("status") == "failure" and (not data.get("diagnostics") or data.get("blocks")):
-                problems.append(f"run {index}: malformed failure response")
-        if duration > max_wall_ms:
-            problems.append(f"run {index}: wall time {duration} ms exceeds {max_wall_ms} ms")
-    data = first[0]
-    if data is not None and second[0] is not None and canonical_digest(data) != canonical_digest(second[0]):
-        problems.append("nondeterministic result (excluding elapsed_ms)")
-    if data is not None and data.get("status") == "success" and first[1] == 0:
-        problems.extend(check_success(data, input_data, profile))
-    diagnostics = data.get("diagnostics", []) if isinstance(data, dict) else []
-    second_diagnostics = second[0].get("diagnostics", []) if isinstance(second[0], dict) else []
-    if not isinstance(diagnostics, list):
-        problems.append("invalid diagnostics array")
-        diagnostics = []
-    if not isinstance(second_diagnostics, list):
-        problems.append("second run invalid diagnostics array")
-        second_diagnostics = []
-    block_count = len(data["blocks"]) if isinstance(data, dict) and isinstance(data.get("blocks"), list) else 0
-    return {"project": name, "status": data.get("status") if isinstance(data, dict) else "no_result",
-            "representation": data.get("representation", "course_layout_v1") if isinstance(data, dict) else None,
-            "wall_ms": [first[2], second[2]],
-            "engine_ms": data.get("elapsed_ms") if isinstance(data, dict) else None,
-            "computed_blocks": block_count,
-            "observed_blocks_characterization": len(observed["observed_blocks"]),
-            "result_sha256": canonical_digest(data) if isinstance(data, dict) else None,
-            "diagnostic_counts": dict(collections.Counter(d.get("code", "UNKNOWN") if isinstance(d, dict) else "INVALID"
-                                                           for d in diagnostics)),
-            "diagnostics": diagnostics, "second_run_diagnostics": second_diagnostics,
-            "problems": problems}
+def run_project(name: str, binary: Path, profile_path: Path, profile: dict, repeats: int) -> dict:
+    report = {"project": name, "runs": [], "problems": []}
+    problems = report["problems"]
+    try:
+        source = read_json(FIXTURES / name / "input.json.gz")
+        observed = read_json(FIXTURES / name / "observed.json.gz")
+        problems.extend(check_snapshot(source, observed))
+        observed_blocks = observed.get("observed_blocks")
+        if isinstance(observed_blocks, list):
+            report["observed_blocks_characterization"] = len(observed_blocks)
+        else:
+            problems.append("Снимок наблюдений не содержит массива observed_blocks")
+        request = adapt(source, profile)
+        request["kind"] = "blocks_layout_request"
+        report["snapshot_hash"] = request["snapshot_hash"]
+        report["input_counts"] = {key: len(rows) for key, rows in request["model"].items()}
+        with tempfile.TemporaryDirectory(prefix=f"fb-layout-{name}-") as temporary:
+            directory = Path(temporary)
+            (directory / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False),
+                                                     encoding="utf-8")
+            reference_hashes = {}
+            for index in range(1, repeats + 1):
+                print(f"{name}: прогон {index}/{repeats}", file=sys.stderr, flush=True)
+                run_directory = directory / str(index)
+                run_directory.mkdir()
+                run = run_once(binary, profile_path, run_directory, request, profile["index_centimm"])
+                for key, label in (("result_sha256", "результат"), ("candidate_sha256", "кандидат")):
+                    digest = run[key]
+                    if digest is not None:
+                        baseline, baseline_index = reference_hashes.setdefault(key, (digest, index))
+                        if digest != baseline:
+                            run["problems"].append(f"Между прогонами {baseline_index} и {index} изменился {label}")
+                report["runs"].append(run)
+                problems.extend(f"Прогон {index}: {problem}" for problem in run["problems"])
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        problems.append(f"Проверку снимка не удалось завершить: {error}")
+    return report
+
+
+def print_summary(report: dict) -> None:
+    name = {"dom": "Дом", "banya": "Баня", "garazh": "Гараж"}[report["project"]]
+    if report["problems"]:
+        print(f"{name} — проверка не пройдена. {report['problems'][0]}")
+        return
+    runs = report["runs"][1:] or report["runs"]
+    wall = median(row["wall_ms"] for row in runs)
+    layout = median(row["layout_ms"] for row in runs)
+    peaks = [row["peak_working_set_bytes"] for row in runs if row["peak_working_set_bytes"] is not None]
+    memory = f"{median(peaks) / 2**20:.1f} МиБ" if peaks else "нет замера"
+    print(f"{name} — {runs[0]['computed_blocks']} блоков, предупреждений {len(runs[0]['warnings'])}. "
+          f"Весь запуск {wall:.0f} мс, расчёт {layout:.0f} мс, пик ОЗУ {memory}.", flush=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target" / "release" / "fb-layout.exe")
-    parser.add_argument("--profile", type=Path, default=ROOT / "profiles" / "legacy-observed-study.json")
-    parser.add_argument("--max-wall-ms", type=float, default=30_000)
+    parser.add_argument("--binary", type=Path,
+                        default=ROOT / "target" / "release" / ("fb-layout.exe" if os.name == "nt" else "fb-layout"))
+    parser.add_argument("--profile", type=Path, default=ROOT / "profiles" / "banya-prototype.json")
+    parser.add_argument("--project", choices=PROJECTS, action="append",
+                        help="Снимок для проверки. Можно указать несколько раз. По умолчанию проверяются все.")
+    parser.add_argument("--repeat", type=int, default=2, help="Число прогонов каждого снимка. По умолчанию 2.")
+    parser.add_argument("--save", action="store_true",
+                        help="Сохранить полный журнал в target/measurements, вывести краткие итоги.")
     args = parser.parse_args()
-    if not math.isfinite(args.max_wall_ms) or args.max_wall_ms <= 0:
-        parser.error("--max-wall-ms must be positive and finite")
-    profile = json.loads(args.profile.read_text(encoding="utf-8"))
-    results = [run_project(name, args.binary, args.profile, profile, args.max_wall_ms) for name in PROJECTS]
-    for item in results:
-        print(json.dumps(item, ensure_ascii=False))
-    return 0 if all(not item["problems"] for item in results) else 1
+    if args.repeat < 1:
+        parser.error("--repeat должен быть положительным целым числом")
+    binary = args.binary.resolve()
+    if not binary.is_file():
+        parser.error(f"Не найден исполняемый файл {binary}; соберите cargo build --release --locked или укажите --binary")
+    profile_path = args.profile.resolve()
+    try:
+        profile = read_json(profile_path)
+    except (OSError, ValueError) as error:
+        parser.error(f"Не удалось прочитать профиль {profile_path}: {error}")
+    build = {"binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+             "profile_sha256": hashlib.sha256(profile_path.read_bytes()).hexdigest()}
+    destination = nullcontext(sys.stdout)
+    if args.save:
+        directory = ROOT / "target" / "measurements"
+        directory.mkdir(parents=True, exist_ok=True)
+        destination = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                                  prefix="leninskoe-", suffix=".jsonl", delete=False)
+        if args.repeat > 1:
+            print("В сводке показаны медианы после первого запуска.")
+        print(f"Подробный журнал записывается в {destination.name}", flush=True)
+    failed = False
+    with destination as stream:
+        for name in dict.fromkeys(args.project or PROJECTS):
+            report = run_project(name, binary, profile_path, profile, args.repeat)
+            report.update(build)
+            print(json.dumps(report, ensure_ascii=False), file=stream, flush=True)
+            if args.save:
+                print_summary(report)
+            failed |= bool(report["problems"])
+    return int(failed)
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main())

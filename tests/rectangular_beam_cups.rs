@@ -80,7 +80,8 @@ fn beam_between_console_faces_keeps_straight_lintels_and_no_embedded_stems() {
             "endXmm": -6303.5, "endYmm": -4480, "endZmm": 2961,
             "geometry": {"widthMm": 160, "heightMm": 315, "heightDirectionZ": 1}
         }]
-    })).unwrap();
+    }))
+    .unwrap();
     for reverse in [false, true] {
         if reverse {
             let beam = &mut request.beams[0];
@@ -90,15 +91,32 @@ fn beam_between_console_faces_keeps_straight_lintels_and_no_embedded_stems() {
             beam.geometry.height_direction_z = -1.0;
         }
         let blocks = layout(&request, &profile);
-        let below_top = blocks.iter().filter(|block| (51..=55).contains(&block.course_index));
-        assert!(below_top.clone().all(|block| block.start.x == block.end.x),
-            "The beam has replaced the transverse wall stock in all five courses");
+        let below_top = blocks
+            .iter()
+            .filter(|block| (51..=55).contains(&block.course_index));
+        assert!(
+            below_top.clone().all(|block| block.start.x == block.end.x),
+            "The beam has replaced the transverse wall stock in all five courses"
+        );
         for x in [-640_000, -192_000] {
-            let bridges: Vec<_> = below_top.clone().filter(|block| block.start.x == x && block.is_bridge).collect();
-            assert_eq!(bridges.iter().map(|block| block.course_index).collect::<Vec<_>>(), [51, 53, 55]);
-            assert!(bridges.iter().all(|block| block.cuts.is_empty() && block.rectangular_cuts.is_empty()));
+            let bridges: Vec<_> = below_top
+                .clone()
+                .filter(|block| block.start.x == x && block.is_bridge)
+                .collect();
+            assert_eq!(
+                bridges
+                    .iter()
+                    .map(|block| block.course_index)
+                    .collect::<Vec<_>>(),
+                [51, 53, 55]
+            );
+            assert!(bridges
+                .iter()
+                .all(|block| block.cuts.is_empty() && block.rectangular_cuts.is_empty()));
         }
-        assert!(blocks.iter().any(|block| block.course_index == 56 && block.kind == "node_T"));
+        assert!(blocks
+            .iter()
+            .any(|block| block.course_index == 56 && block.kind == "node_T"));
     }
 }
 
@@ -364,7 +382,7 @@ fn beam_in_the_l_extension_is_measured_from_actual_stock_origin() {
     let beam = &mut request.beams[0];
     beam.start_ymm = -500.0;
     beam.end_ymm = -80.0;
-    let empty_side = finalize_parts(&request, &profile, &[corner.clone()]).unwrap();
+    let empty_side = finalize_parts(&request, &profile, std::slice::from_ref(corner)).unwrap();
     assert_eq!(empty_side[0].id, corner.id);
     assert!(empty_side[0].rectangular_cuts.is_empty());
 }

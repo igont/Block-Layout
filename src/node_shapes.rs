@@ -1,6 +1,7 @@
 //! Геометрия ортогонального каталога: TestAddon/GDL/Блок FB.xml, Script_3D.
 //! Упрощённое тело без шипов и верхних технологических отверстий; размеры в мм.
-use crate::layout::Block;
+use crate::layout_model::Block;
+use crate::machining::{CutLocation, NodeCut, MAX_CODE_SLOT};
 use crate::solid_geometry::{box_mesh, subtract, Mesh, Plane};
 
 type P = [f64; 2];
@@ -11,15 +12,13 @@ pub(crate) const CORNER_EXTENSION_CENTIMM: i64 = 9650;
 pub(crate) fn corner_extensions(block: &Block) -> [i64; 2] {
     let mut extensions = [0, 0];
     for cut in &block.cuts {
-        let mut fields = cut.split(':');
-        if !matches!(fields.next(), Some("Type1" | "Type2" | "Type3" | "Type4")) {
+        let Ok(cut) = NodeCut::parse(cut) else {
+            continue;
+        };
+        if !matches!(cut.key, "Type1" | "Type2" | "Type3" | "Type4") {
             continue;
         }
-        let Some(location) = fields.next() else { continue; };
-        let position = location.strip_prefix('p').and_then(|p| p.parse::<i64>().ok())
-            .or_else(|| location.strip_prefix('x').and_then(|x| x.parse::<i64>().ok())
-                .and_then(|x| x.checked_sub(1)?.checked_mul(32_000)));
-        match position {
+        match cut.position_centimm() {
             Some(0) => extensions[0] = CORNER_EXTENSION_CENTIMM,
             Some(p) if p == block.length_centimm => extensions[1] = CORNER_EXTENSION_CENTIMM,
             _ => {}
@@ -50,29 +49,36 @@ pub(crate) fn relocate_node_cuts(
     from_centimm: i64,
     to_centimm: i64,
 ) -> Result<(), crate::api::ApiFailure> {
-    let issue = |message: &str| crate::api::ApiFailure::new("INVALID_PRODUCT_CODE", message, Some(block.id.clone()));
+    let issue = |message: &str| {
+        crate::api::ApiFailure::new("INVALID_PRODUCT_CODE", message, Some(block.id.clone()))
+    };
     let mut relocated = Vec::new();
     for cut in &block.cuts {
         if !cut.starts_with("Type") {
             relocated.push(cut.clone());
             continue;
         }
-        let mut fields = cut.splitn(4, ':');
-        let kind = fields.next().unwrap_or("");
-        let location = fields.next().unwrap_or("");
-        let side = fields.next().ok_or_else(|| issue("Отсутствует сторона врезки"))?;
-        let sources = fields.next().ok_or_else(|| issue("Отсутствуют источники врезки"))?;
-        let position = if let Some(x) = location.strip_prefix('x') {
-            x.parse::<i64>().ok().filter(|x| *x > 0 && *x <= 3126)
-                .map(|x| (x - 1) * 32_000)
-        } else {
-            location.strip_prefix('p').and_then(|p| p.parse::<i64>().ok())
-        }.filter(|p| *p >= 0 && *p <= block.length_centimm)
+        let cut = NodeCut::parse(cut).map_err(|_| issue("Некорректная запись врезки"))?;
+        if matches!(cut.location, CutLocation::Slot(x) if !(1..=MAX_CODE_SLOT).contains(&x)) {
+            return Err(issue("Некорректная координата врезки"));
+        }
+        let position = cut
+            .position_centimm()
+            .filter(|p| (0..=block.length_centimm).contains(p))
             .ok_or_else(|| issue("Некорректная координата врезки"))?;
-        match relocated_position(kind, position, from_centimm, to_centimm) {
-            Ok(Some(p)) => relocated.push(format!("{kind}:p{p}:{side}:{sources}")),
+        if cut.sources.is_none() {
+            return Err(issue("Отсутствуют источники врезки"));
+        }
+        match relocated_position(cut.key, position, from_centimm, to_centimm) {
+            Ok(Some(p)) => relocated.push(cut.with_offset(p)),
             Ok(None) => (),
-            Err(message) => return Err(crate::api::ApiFailure::new("NODE_CUT_CROSSES_SPLIT", message, Some(block.id.clone()))),
+            Err(message) => {
+                return Err(crate::api::ApiFailure::new(
+                    "NODE_CUT_CROSSES_SPLIT",
+                    message,
+                    Some(block.id.clone()),
+                ))
+            }
         }
     }
     block.cuts = relocated;
@@ -80,10 +86,23 @@ pub(crate) fn relocate_node_cuts(
 }
 
 /// A partial profile still intersects the part even if its center was removed.
-pub(crate) fn relocated_position(kind: &str, position: i64, from: i64, to: i64) -> Result<Option<i64>, &'static str> {
-    if (from..=to).contains(&position) { return Ok(Some(position - from)); }
-    let reach = if matches!(kind, "Type6" | "Type7_1") { 9_650 } else { 9_705 };
-    if position.saturating_add(reach) <= from || position.saturating_sub(reach) >= to { return Ok(None); }
+pub(crate) fn relocated_position(
+    kind: &str,
+    position: i64,
+    from: i64,
+    to: i64,
+) -> Result<Option<i64>, &'static str> {
+    if (from..=to).contains(&position) {
+        return Ok(Some(position - from));
+    }
+    let reach = if matches!(kind, "Type6" | "Type7_1") {
+        9_650
+    } else {
+        9_705
+    };
+    if position.saturating_add(reach) <= from || position.saturating_sub(reach) >= to {
+        return Ok(None);
+    }
     Err("Разрез оставляет часть производственной врезки за границей её координаты")
 }
 
@@ -131,37 +150,35 @@ struct Cut<'a> {
 fn cuts(block: &Block, last: usize) -> Result<Vec<Cut<'_>>, String> {
     let mut result = Vec::new();
     for text in &block.cuts {
-        let mut fields = text.split(':');
-        let name = fields.next().unwrap_or("");
         if text.starts_with("arm:") && text.ends_with(":distal") {
             continue; // node_geometry.rs:230; реальные внешние вычеты делает materializer.
         }
-        if !name.starts_with("Type") {
+        if !text.starts_with("Type") {
             return Err(format!("Неизвестный fixed-запил узла: {text}"));
         }
-        let number = |field: Option<&str>, prefix| -> Result<usize, String> {
-            field
-                .and_then(|v| v.strip_prefix(prefix))
-                .and_then(|v| v.parse().ok())
-                .ok_or_else(|| format!("Некорректный каталожный запил: {text}"))
-        };
-        let location = fields.next().unwrap_or("");
-        let position_mm = location.strip_prefix('p').map(|p| p.parse::<i64>()
-            .map(|p| p as f64 / 100.).map_err(|_| format!("Некорректная координата: {text}"))).transpose()?;
-        let slot = if let Some(position) = position_mm {
-            if position < 0. || position > block.length_centimm as f64 / 100. {
-                return Err(format!("Врезка за пределами детали: {text}"));
+        let cut =
+            NodeCut::parse(text).map_err(|_| format!("Некорректный каталожный запил: {text}"))?;
+        let name = cut.key;
+        let (slot, position_mm) = match cut.location {
+            CutLocation::Slot(slot) => (usize::try_from(slot).unwrap_or(0), None),
+            CutLocation::Offset(position) => {
+                if !(0..=block.length_centimm).contains(&position) {
+                    return Err(format!("Врезка за пределами детали: {text}"));
+                }
+                let slot = if position == 0 {
+                    1
+                } else if position == block.length_centimm {
+                    last
+                } else {
+                    2
+                };
+                (slot, Some(position as f64 / 100.0))
             }
-            if position == 0. { 1 } else if position == block.length_centimm as f64 / 100. { last } else { 2 }
-        } else { number(Some(location), 'x')? };
-        let mut face = number(fields.next(), 'y')?;
-        if slot == 0 || slot > last || !(1..=3).contains(&face) {
+        };
+        if slot == 0 || slot > last {
             return Err(format!("Запил вне слотов изделия: {text}"));
         }
-        // BlockFbGdlAdapter.hpp:97: legacy y для Type8/8.1 меняется 1 <-> 3.
-        if matches!(name, "Type8" | "Type8_1") {
-            face = 4 - face;
-        }
+        let face = usize::from(cut.canonical_face());
         if name == "Type7_1" {
             result.extend([
                 Cut {
@@ -178,7 +195,12 @@ fn cuts(block: &Block, last: usize) -> Result<Vec<Cut<'_>>, String> {
                 },
             ]);
         } else {
-            result.push(Cut { name, slot, face, position_mm });
+            result.push(Cut {
+                name,
+                slot,
+                face,
+                position_mm,
+            });
         }
     }
     Ok(result)
@@ -363,14 +385,27 @@ fn triangles(mut polygon: Vec<P>) -> Result<Vec<[P; 3]>, String> {
 pub(crate) fn plain_offcut(block: &Block, kept: (i64, i64)) -> bool {
     let length = block.length_centimm as f64 / 100.0;
     let last = ((length / 320.0).round() as usize + 1).max(2);
-    let Ok(cuts) = cuts(block, last) else { return false; };
-    !cuts.is_empty() && cuts.iter().all(|cut| {
-        polygons(cut, last, length).is_ok_and(|polygons| polygons.iter().all(|polygon| {
-            let min = polygon.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min).max(0.0);
-            let max = polygon.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max).min(length);
-            min >= kept.0 as f64 / 100.0 - 1e-8 && max <= kept.1 as f64 / 100.0 + 1e-8
-        }))
-    })
+    let Ok(cuts) = cuts(block, last) else {
+        return false;
+    };
+    !cuts.is_empty()
+        && cuts.iter().all(|cut| {
+            polygons(cut, last, length).is_ok_and(|polygons| {
+                polygons.iter().all(|polygon| {
+                    let min = polygon
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::INFINITY, f64::min)
+                        .max(0.0);
+                    let max = polygon
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .min(length);
+                    min >= kept.0 as f64 / 100.0 - 1e-8 && max <= kept.1 as f64 / 100.0 + 1e-8
+                })
+            })
+        })
 }
 
 /// Материализует fixed-node каталог в WORLD мм, сохраняя номинальную ось изделия.
@@ -385,8 +420,13 @@ pub fn node_stock(block: &Block, width_mm: f64, height_mm: f64) -> Result<Vec<Me
     let product = block
         .product_key
         .as_deref()
-        .or_else(|| block.cuts.iter().find(|cut| cut.starts_with("Type"))
-            .and_then(|cut| cut.split(':').next()))
+        .or_else(|| {
+            block
+                .cuts
+                .iter()
+                .find(|cut| cut.starts_with("Type"))
+                .and_then(|cut| NodeCut::parse(cut).ok().map(|cut| cut.key))
+        })
         .ok_or("У узла нет product_key")?;
     if !matches!(
         product,
@@ -634,7 +674,10 @@ mod tests {
         clipped.catalog_nominal_centimm = Some(32000);
         clipped.cuts.push("arm:w:distal".into());
         let actual = node_stock(&clipped, 193., 63.).unwrap();
-        assert!(actual.iter().flat_map(|m| &m.vertices).all(|p| p[0] <= 293.000001));
+        assert!(actual
+            .iter()
+            .flat_map(|m| &m.vertices)
+            .all(|p| p[0] <= 293.000001));
         let before: f64 = expected.iter().map(crate::solid_geometry::volume).sum();
         let after: f64 = actual.iter().map(crate::solid_geometry::volume).sum();
         assert!(after < before);
@@ -699,11 +742,19 @@ mod tests {
 
     #[test]
     fn relocated_internal_profile_keeps_its_shape_on_a_shorter_part() {
-        let original = block("Type6", 640, 0, [0., 0.], &["Type6:x2:y1:w"]);
-        let mut shortened = block("Type6", 640, 0, [0., 0.], &["Type6:p16000:y1:w"]);
+        let original = block("Type6", 640, 0, [0., 0.], &["Type6:x2:y1"]);
+        let mut shortened = block("Type6", 640, 0, [0., 0.], &["Type6:p16000:y1"]);
         shortened.length_centimm = 48000;
-        let original_volume: f64 = node_stock(&original, 193., 63.).unwrap().iter().map(crate::solid_geometry::volume).sum();
-        let actual_volume: f64 = node_stock(&shortened, 193., 63.).unwrap().iter().map(crate::solid_geometry::volume).sum();
+        let original_volume: f64 = node_stock(&original, 193., 63.)
+            .unwrap()
+            .iter()
+            .map(crate::solid_geometry::volume)
+            .sum();
+        let actual_volume: f64 = node_stock(&shortened, 193., 63.)
+            .unwrap()
+            .iter()
+            .map(crate::solid_geometry::volume)
+            .sum();
         assert!((original_volume - actual_volume - 160. * 193. * 63.).abs() < 1e-4);
     }
     #[test]
@@ -720,7 +771,18 @@ mod tests {
             ("Type8_1", 1, 3),
             ("Type10_1", 1, 2),
         ] {
-            for p in polygons(&Cut { name, slot, face, position_mm: None }, 3, 640.).unwrap() {
+            for p in polygons(
+                &Cut {
+                    name,
+                    slot,
+                    face,
+                    position_mm: None,
+                },
+                3,
+                640.,
+            )
+            .unwrap()
+            {
                 assert!(!triangles(p).unwrap().is_empty());
             }
         }

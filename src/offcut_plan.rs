@@ -1,7 +1,7 @@
 //! Подтверждённые пары рядовых деталей из одной заготовки. Геометрия установки
 //! сохраняется; пропил и оставшийся материал проверяются в координатах заготовки.
 use crate::api::{ApiFailure, LayoutRequest};
-use crate::layout::{Block, Profile};
+use crate::layout_model::{Block, Profile};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +50,10 @@ pub struct StockCutPlan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DoborSide { Negative, Positive }
+pub enum DoborSide {
+    Negative,
+    Positive,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DoborGroup {
@@ -58,15 +61,15 @@ pub struct DoborGroup {
     pub side: DoborSide,
 }
 
-pub struct PreparedParts {
-    pub blocks: Vec<Block>,
+pub struct PreparedParts<'a> {
+    pub blocks: &'a [Block],
     pub parents: BTreeMap<String, String>,
     pub dobor_groups: BTreeMap<String, DoborGroup>,
     pub stock_plans: BTreeMap<String, StockCutPlan>,
     pub zones: BTreeMap<String, Vec<String>>,
 }
 
-impl PreparedParts {
+impl PreparedParts<'_> {
     pub fn annotate(&self, value: &mut Value) {
         let Some(id) = value.get("id").and_then(Value::as_str).map(str::to_owned) else {
             return;
@@ -124,14 +127,22 @@ fn obstacle_zones(block: &Block, request: &LayoutRequest) -> Vec<String> {
 
 fn has_opening_head_cut(block: &Block, request: &LayoutRequest) -> bool {
     block.obstacle_ends().iter().any(|end| {
-        let Some(id) = end.source_id.strip_prefix("opening:") else { return false; };
-        let Some(opening) = request.opening_volumes.iter().find(|o| o.guid == id) else { return false; };
+        let Some(id) = end.source_id.strip_prefix("opening:") else {
+            return false;
+        };
+        let Some(opening) = request.opening_volumes.iter().find(|o| o.guid == id) else {
+            return false;
+        };
         let bottom = block.z_centimm as f64 / 100.0;
         let rise = opening.end_top_zmm - opening.start_top_zmm;
-        if rise.abs() <= 1e-7 { return false; }
+        if rise.abs() <= 1e-7 {
+            return false;
+        }
         let t = (bottom - opening.start_top_zmm) / rise;
         // At the original endpoints this remains a side reveal, not a head cut.
-        if !(0.0 < t && t < 1.0) { return false; }
+        if !(0.0 < t && t < 1.0) {
+            return false;
+        }
         let point = if end.left { block.start } else { block.end };
         let x = opening.start_xmm + (opening.end_xmm - opening.start_xmm) * t;
         let y = opening.start_ymm + (opening.end_ymm - opening.start_ymm) * t;
@@ -184,12 +195,21 @@ fn candidate(
     request: &LayoutRequest,
     profile: &Profile,
 ) -> Option<((i64, i64), Candidate)> {
-    let typed = block.kind.starts_with("node_") && matches!(block.product_key.as_deref(),
-        Some("Type5_1" | "Type6" | "Type7_1" | "Type8" | "Type8_1"));
-    if block.is_bridge || !block.components.is_empty() || has_opening_head_cut(block, request)
-        || !typed && (block.kind != "ordinary" || block.product_key.is_some()
-            || !block.arms.is_empty() || !block.cuts.is_empty())
-        || typed && block.cuts.iter().any(|cut| !cut.starts_with("Type")) {
+    let typed = block.kind.starts_with("node_")
+        && matches!(
+            block.product_key.as_deref(),
+            Some("Type5_1" | "Type6" | "Type7_1" | "Type8" | "Type8_1")
+        );
+    if block.is_bridge
+        || !block.components.is_empty()
+        || has_opening_head_cut(block, request)
+        || !typed
+            && (block.kind != "ordinary"
+                || block.product_key.is_some()
+                || !block.arms.is_empty()
+                || !block.cuts.is_empty())
+        || typed && block.cuts.iter().any(|cut| !cut.starts_with("Type"))
+    {
         return None;
     }
     let zone_ids = obstacle_zones(block, request);
@@ -232,22 +252,36 @@ fn candidate(
     let stock_first = block.natural_end_left() && !block.hide_spikes_left();
     let typed_stock = if typed {
         // Одна наружная заводская грань фиксирует место детали в заготовке.
-        if !stock_first && !(block.natural_end_right() && !block.hide_spikes_right()) { return None; }
-        let offset = if stock_first { 0 } else { STOCK - block.length_centimm };
+        if !stock_first && !(block.natural_end_right() && !block.hide_spikes_right()) {
+            return None;
+        }
+        let offset = if stock_first {
+            0
+        } else {
+            STOCK - block.length_centimm
+        };
         let kept = (offset, offset + length);
         let mut stock = block.clone();
         stock.length_centimm = STOCK;
         stock.arms.clear();
-        stock.cuts = block.cuts.iter().map(|cut| {
-            let fields: Vec<_> = cut.splitn(4, ':').collect();
-            let position = fields.get(1).and_then(|p| p.strip_prefix('p').and_then(|v| v.parse::<i64>().ok())
-                .or_else(|| p.strip_prefix('x').and_then(|v| v.parse::<i64>().ok()).map(|v| (v-1)*32000)))?;
-            Some(format!("{}:p{}:{}:{}", fields[0], position + offset, fields.get(2)?, fields.get(3)?))
-        }).collect::<Option<Vec<_>>>()?;
-        if !crate::node_shapes::plain_offcut(&stock, kept) { return None; }
-        let code = crate::code_result::export_block(request, profile, &stock).ok()?;
+        stock.cuts = block
+            .cuts
+            .iter()
+            .map(|cut| {
+                let cut = crate::machining::NodeCut::parse(cut).ok()?;
+                let position = cut.position_centimm()?.checked_add(offset)?;
+                cut.sources?;
+                Some(cut.with_offset(position))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if !crate::node_shapes::plain_offcut(&stock, kept) {
+            return None;
+        }
+        let code = crate::product_code::export_block(request, profile, &stock).ok()?;
         Some(code.get("code1")?.as_str()?.to_owned())
-    } else { None };
+    } else {
+        None
+    };
     Some((
         section(block, request, profile)?,
         Candidate {
@@ -271,16 +305,30 @@ fn mm(interval: (i64, i64)) -> [f64; 2] {
 fn assign(prepared: &mut PreparedParts, a: &Candidate, b: &Candidate) {
     let typed = a.typed_stock.is_some();
     let (first, second) = if typed {
-        if a.stock_first { (a, b) } else { (b, a) }
+        if a.stock_first {
+            (a, b)
+        } else {
+            (b, a)
+        }
     } else if a.end == End::Right || b.end == End::Left {
         (b, a)
     } else {
         (a, b)
     };
     let first_start = if typed && (first.index == a.index || first.end != End::Flat)
-        || !typed && first.end == End::Left { 0 } else { KERF };
+        || !typed && first.end == End::Left
+    {
+        0
+    } else {
+        KERF
+    };
     let second_end = if typed && (second.index == a.index || second.end != End::Flat)
-        || !typed && second.end == End::Right { STOCK } else { STOCK - KERF };
+        || !typed && second.end == End::Right
+    {
+        STOCK
+    } else {
+        STOCK - KERF
+    };
     let first_interval = (first_start, first_start + first.length);
     let second_interval = (second_end - second.length, second_end);
     let mut cuts = Vec::new();
@@ -327,15 +375,25 @@ fn assign(prepared: &mut PreparedParts, a: &Candidate, b: &Candidate) {
         .map(|(c, interval)| StockPart {
             block_id: prepared.blocks[c.index].id.clone(),
             interval_mm: mm(interval),
-            reversed: typed && c.index == b.index && c.end != End::Flat
+            reversed: typed
+                && c.index == b.index
+                && c.end != End::Flat
                 && ((c.end == End::Left) != (interval.0 == 0)),
             stock_end: if typed {
-                if interval.0 == 0 { "left" } else if interval.1 == STOCK { "right" } else { "none" }
-            } else { match c.end {
-                End::Left => "left",
-                End::Right => "right",
-                End::Flat => "none",
-            } },
+                if interval.0 == 0 {
+                    "left"
+                } else if interval.1 == STOCK {
+                    "right"
+                } else {
+                    "none"
+                }
+            } else {
+                match c.end {
+                    End::Left => "left",
+                    End::Right => "right",
+                    End::Flat => "none",
+                }
+            },
         })
         .collect();
     prepared.stock_plans.insert(
@@ -352,7 +410,8 @@ fn assign(prepared: &mut PreparedParts, a: &Candidate, b: &Candidate) {
 }
 
 fn fits(source: &Candidate, child: &Candidate) -> bool {
-    let flat_ends = i64::from(source.typed_stock.is_none() && source.end == End::Flat) + i64::from(child.end == End::Flat);
+    let flat_ends = i64::from(source.typed_stock.is_none() && source.end == End::Flat)
+        + i64::from(child.end == End::Flat);
     source.index != child.index
         && (source.typed_stock.is_some() || source.end != child.end || source.end == End::Flat)
         && source.length + child.length <= STOCK - KERF * (1 + flat_ends)
@@ -365,9 +424,16 @@ fn select_sides(groups: &mut BTreeMap<(i64, i64), Vec<Candidate>>, request: &Lay
     let mut scores: BTreeMap<String, [bool; 2]> = BTreeMap::new();
     for candidates in groups.values() {
         for child in candidates {
-            if !child.short || child.zone_ids.len() != 1 { continue; }
-            let Some(side) = child.side else { continue; };
-            if candidates.iter().any(|source| opposite_source(source, child)) {
+            if !child.short || child.zone_ids.len() != 1 {
+                continue;
+            }
+            let Some(side) = child.side else {
+                continue;
+            };
+            if candidates
+                .iter()
+                .any(|source| opposite_source(source, child))
+            {
                 eligible.insert(child.index);
                 scores.entry(child.zone_ids[0].clone()).or_default()[usize::from(side)] = true;
             }
@@ -375,47 +441,72 @@ fn select_sides(groups: &mut BTreeMap<(i64, i64), Vec<Candidate>>, request: &Lay
     }
     let mut selected = BTreeMap::new();
     for (zone, score) in &scores {
-        let high_side = request.opening_volumes.iter().find(|o| &o.guid == zone)
+        let high_side = request
+            .opening_volumes
+            .iter()
+            .find(|o| &o.guid == zone)
             .filter(|o| (o.start_top_zmm - o.end_top_zmm).abs() > 1e-8)
             .map(|o| {
-                let forward = o.end_xmm > o.start_xmm
-                    || o.end_xmm == o.start_xmm && o.end_ymm > o.start_ymm;
+                let forward =
+                    o.end_xmm > o.start_xmm || o.end_xmm == o.start_xmm && o.end_ymm > o.start_ymm;
                 (o.end_top_zmm > o.start_top_zmm) == forward
             });
-        let side = high_side.filter(|&side| score[usize::from(side)])
+        let side = high_side
+            .filter(|&side| score[usize::from(side)])
             .unwrap_or(score[1]);
         selected.insert(zone.clone(), side);
     }
     for child in groups.values_mut().flatten() {
-        child.receives_offcut = eligible.contains(&child.index) && child.side.is_some_and(|side| {
-            child.zone_ids.iter().all(|zone| selected.get(zone) == Some(&side))
-        });
+        child.receives_offcut = eligible.contains(&child.index)
+            && child.side.is_some_and(|side| {
+                child
+                    .zone_ids
+                    .iter()
+                    .all(|zone| selected.get(zone) == Some(&side))
+            });
     }
 }
 
 fn opposite_source(source: &Candidate, child: &Candidate) -> bool {
-    source.side.is_some() && source.side != child.side
-        && source.zone_ids.iter().any(|zone| child.zone_ids.contains(zone))
+    source.side.is_some()
+        && source.side != child.side
+        && source
+            .zone_ids
+            .iter()
+            .any(|zone| child.zone_ids.contains(zone))
         && fits(source, child)
 }
 
 fn match_group(prepared: &mut PreparedParts, candidates: &[Candidate]) {
     let mut available: BTreeSet<usize> = (0..candidates.len()).collect();
-    let mut children: Vec<_> = candidates.iter().enumerate()
-        .filter(|(_, c)| c.receives_offcut).collect();
+    let mut children: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.receives_offcut)
+        .collect();
     // Крупные получатели первыми: маленький не забирает единственный
     // остаток, из которого можно выпилить более длинную деталь.
-    children.sort_by_key(|(_, c)| (
-        &c.zone_ids, std::cmp::Reverse(c.length), &prepared.blocks[c.index].id,
-    ));
+    children.sort_by_key(|(_, c)| {
+        (
+            &c.zone_ids,
+            std::cmp::Reverse(c.length),
+            &prepared.blocks[c.index].id,
+        )
+    });
     for (child_index, child) in children {
-        if !available.contains(&child_index) { continue; }
-        let source_index = available.iter().copied()
+        if !available.contains(&child_index) {
+            continue;
+        }
+        let source_index = available
+            .iter()
+            .copied()
             .filter(|&i| !candidates[i].receives_offcut && opposite_source(&candidates[i], child))
-            .min_by_key(|&i| (
-                STOCK - candidates[i].length - child.length,
-                &prepared.blocks[candidates[i].index].id,
-            ));
+            .min_by_key(|&i| {
+                (
+                    STOCK - candidates[i].length - child.length,
+                    &prepared.blocks[candidates[i].index].id,
+                )
+            });
         if let Some(i) = source_index {
             available.remove(&i);
             available.remove(&child_index);
@@ -424,17 +515,16 @@ fn match_group(prepared: &mut PreparedParts, candidates: &[Candidate]) {
     }
 }
 
-pub fn prepare(
+pub fn prepare<'a>(
     request: &LayoutRequest,
     profile: &Profile,
-    blocks: &[Block],
-) -> Result<PreparedParts, ApiFailure> {
+    blocks: &'a [Block],
+) -> Result<PreparedParts<'a>, ApiFailure> {
     // Geometry is finalized by the layout owner before classification.
-    let blocks = blocks.to_vec();
     let mut ids = BTreeSet::new();
     let mut ambiguous_ids = BTreeSet::new();
-    for block in &blocks {
-        crate::code_result::validate_end_states(block)?;
+    for block in blocks {
+        crate::layout_model::validate_end_states(block)?;
         if !ids.insert(&block.id) {
             ambiguous_ids.insert(block.id.clone());
         }
@@ -465,12 +555,21 @@ pub fn prepare(
     select_sides(&mut groups, request);
     for candidate in groups.values().flatten() {
         let id = &prepared.blocks[candidate.index].id;
-        prepared.zones.insert(id.clone(), candidate.zone_ids.clone());
+        prepared
+            .zones
+            .insert(id.clone(), candidate.zone_ids.clone());
         if candidate.receives_offcut {
-            prepared.dobor_groups.insert(id.clone(), DoborGroup {
-                source_id: candidate.zone_ids[0].clone(),
-                side: if candidate.side == Some(true) { DoborSide::Positive } else { DoborSide::Negative },
-            });
+            prepared.dobor_groups.insert(
+                id.clone(),
+                DoborGroup {
+                    source_id: candidate.zone_ids[0].clone(),
+                    side: if candidate.side == Some(true) {
+                        DoborSide::Positive
+                    } else {
+                        DoborSide::Negative
+                    },
+                },
+            );
         }
     }
     for candidates in groups.values() {
@@ -522,15 +621,24 @@ mod tests {
     #[test]
     fn one_opening_keeps_the_same_side_across_different_sections() {
         let mut groups = BTreeMap::from([
-            ((19_300, 6300), vec![part(0, 30_600, false), part(3, 30_600, true)]),
+            (
+                (19_300, 6300),
+                vec![part(0, 30_600, false), part(3, 30_600, true)],
+            ),
             (
                 (16_000, 6300),
-                vec![part(1, 30_600, true), part(2, 30_600, true), part(4, 30_600, false)],
+                vec![
+                    part(1, 30_600, true),
+                    part(2, 30_600, true),
+                    part(4, 30_600, false),
+                ],
             ),
         ]);
         select_sides(&mut groups, &empty_request());
         assert!(!groups[&(19_300, 6300)][0].receives_offcut);
-        assert!(groups[&(16_000, 6300)][..2].iter().all(|c| c.receives_offcut));
+        assert!(groups[&(16_000, 6300)][..2]
+            .iter()
+            .all(|c| c.receives_offcut));
         assert!(!groups[&(16_000, 6300)][2].receives_offcut);
     }
 }

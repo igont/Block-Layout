@@ -2,7 +2,8 @@
 //! The same assembly predicate is used before selection and before filling.
 use crate::domain::Point;
 use crate::end_state::EndStates;
-use crate::layout::{Block, BlockArm};
+use crate::layout_model::{Block, BlockArm};
+use crate::machining::NodeCut;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn axis(rotation: u16) -> Option<(i64, i64)> {
@@ -86,24 +87,17 @@ pub(crate) fn compose(
             if !cut.starts_with("Type") {
                 continue;
             }
-            let mut fields = cut.splitn(4, ':');
-            let key = fields.next()?;
-            let location = fields.next()?;
-            let face = fields.next()?.strip_prefix('y')?.parse::<u8>().ok()?;
-            let sources = fields.next()?;
-            let local = if let Some(x) = location.strip_prefix('x') {
-                (x.parse::<i64>().ok()? - 1) * 32_000
-            } else {
-                location.strip_prefix('p')?.parse::<i64>().ok()?
-            };
-            let position = project(part.start, origin, direction) + sign * local;
-            if position < 0 || position > length || !(1..=3).contains(&face) {
+            let cut = NodeCut::parse(cut).ok()?;
+            let local = cut.position_centimm()?;
+            let position =
+                project(part.start, origin, direction).checked_add(sign.checked_mul(local)?)?;
+            if position < 0 || position > length {
                 return None;
             }
-            let face = if sign < 0 { 4 - face } else { face };
-            cuts.entry((key.to_owned(), position, face))
+            let face = cut.oriented_face(sign < 0);
+            cuts.entry((cut.key.to_owned(), position, face))
                 .or_default()
-                .extend(sources.split(',').map(str::to_owned));
+                .extend(cut.sources?.split(',').map(str::to_owned));
         }
     }
     if cuts.len() < 2 {

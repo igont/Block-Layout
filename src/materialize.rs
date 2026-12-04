@@ -1,6 +1,6 @@
 //! Геометрия готовых деталей после осевых разрезов; снятие шипов зависит от происхождения торца.
 use crate::api::{ApiFailure, LayoutRequest};
-use crate::layout::{Block, Profile};
+use crate::layout_model::{Block, Profile};
 use crate::solid_geometry::{self as solid, Mesh, Plane};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -100,8 +100,10 @@ pub fn materialize(
     let prepared = crate::offcut_plan::prepare(request, profile, blocks)?;
     let mut effective = request.clone();
     crate::effective_geometry::normalize_beams(&mut effective);
-    let mut materialized = materialize_parts(&effective, &prepared.blocks)?;
-    for block in &mut materialized.exchange_blocks { prepared.annotate(block); }
+    let mut materialized = materialize_parts(&effective, prepared.blocks)?;
+    for block in &mut materialized.exchange_blocks {
+        prepared.annotate(block);
+    }
     for block in &mut materialized.physical.blocks {
         block.cut_from_block_id = prepared.parents.get(&block.id).cloned();
         block.dobor_group = prepared.dobor_groups.get(&block.id).cloned();
@@ -119,7 +121,6 @@ fn materialize_parts(
     let mut diagnostics = Vec::new();
     let mut profile_warning: Option<ApiFailure> = None;
     for block in blocks {
-        crate::code_result::validate_end_states(block)?;
         if let Some(warning) = crate::node_shapes::node_profile_warning(block) {
             if let Some(existing) = profile_warning.as_mut() {
                 existing.occurrences += 1;
@@ -247,7 +248,7 @@ fn materialize_parts(
             origin = sub(origin, scale(axes[0], leading));
         }
         let nominal = length;
-        let stocks = crate::block_geometry::stock(block,width)?;
+        let stocks = crate::block_geometry::stock(block, width)?;
         let stock = combine(&stocks);
         let mut bodies = stocks;
         let mut cuts = Vec::new();
@@ -264,7 +265,10 @@ fn materialize_parts(
             .into_iter()
             .collect();
         for p in crate::block_geometry::end_cuts(block) {
-            bodies = bodies.into_iter().filter_map(|m| solid::clip(&m, &p)).collect();
+            bodies = bodies
+                .into_iter()
+                .filter_map(|m| solid::clip(&m, &p))
+                .collect();
             cuts.push(local_plane_cut(p, origin, axes, &sources));
         }
         bodies = crate::block_geometry::subtract_rectangular_cuts(bodies, block, width);

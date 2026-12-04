@@ -180,17 +180,24 @@ fn compile(problem: &Problem) -> Result<(Compiled, Vec<Vec<usize>>), SolveError>
     ))
 }
 
-fn revise(compiled: &Compiled, domains: &mut [Vec<usize>], arc: (usize, bool)) -> Option<usize> {
+// Keep only the domains changed since each decision. Restoring a checkpoint
+// returns to an arc-consistent parent without copying unrelated components.
+type Trail = Vec<(usize, Vec<usize>)>;
+
+fn revise(
+    compiled: &Compiled,
+    domains: &mut [Vec<usize>],
+    arc: (usize, bool),
+    trail: &mut Trail,
+) -> Option<usize> {
     let table = &compiled.tables[arc.0];
     let (source, target) = if arc.1 {
         (table.right, table.left)
     } else {
         (table.left, table.right)
     };
-    let before = domains[source].len();
-    let target_values = domains[target].clone();
-    domains[source].retain(|&candidate| {
-        target_values.iter().any(|&other| {
+    let supported = |candidate: usize| {
+        domains[target].iter().any(|&other| {
             let pair = if arc.1 {
                 (other, candidate)
             } else {
@@ -198,26 +205,46 @@ fn revise(compiled: &Compiled, domains: &mut [Vec<usize>], arc: (usize, bool)) -
             };
             table.allowed.contains(&pair)
         })
-    });
-    (domains[source].len() != before).then_some(source)
+    };
+    let first = domains[source].iter().position(|&v| !supported(v))?;
+    let mut kept = domains[source][..first].to_vec();
+    kept.extend(
+        domains[source][first + 1..]
+            .iter()
+            .copied()
+            .filter(|&v| supported(v)),
+    );
+    trail.push((source, std::mem::replace(&mut domains[source], kept)));
+    Some(source)
 }
 
-fn propagate(compiled: &Compiled, domains: &mut [Vec<usize>]) -> bool {
-    if domains.iter().any(Vec::is_empty) {
+fn propagate(
+    compiled: &Compiled,
+    domains: &mut [Vec<usize>],
+    changed: Option<usize>,
+    trail: &mut Trail,
+) -> bool {
+    if changed.is_none() && domains.iter().any(Vec::is_empty) {
         return false;
     }
-    let mut queue = VecDeque::from((0..compiled.arcs.len()).collect::<Vec<_>>());
-    let mut queued = vec![true; compiled.arcs.len()];
-    while let Some(arc_index) = queue.pop_front() {
-        queued[arc_index] = false;
-        if let Some(changed) = revise(compiled, domains, compiled.arcs[arc_index]) {
+    let mut queue: VecDeque<_> = match changed {
+        Some(i) => compiled.incoming_arcs[i].iter().copied().collect(),
+        None => (0..compiled.arcs.len()).collect(),
+    };
+    let mut queued = vec![false; compiled.arcs.len()];
+    for &i in &queue {
+        queued[i] = true;
+    }
+    while let Some(i) = queue.pop_front() {
+        queued[i] = false;
+        if let Some(changed) = revise(compiled, domains, compiled.arcs[i], trail) {
             if domains[changed].is_empty() {
                 return false;
             }
-            for &neighbor_index in &compiled.incoming_arcs[changed] {
-                if !queued[neighbor_index] {
-                    queue.push_back(neighbor_index);
-                    queued[neighbor_index] = true;
+            for &neighbor in &compiled.incoming_arcs[changed] {
+                if !queued[neighbor] {
+                    queue.push_back(neighbor);
+                    queued[neighbor] = true;
                 }
             }
         }
@@ -227,12 +254,19 @@ fn propagate(compiled: &Compiled, domains: &mut [Vec<usize>]) -> bool {
 
 fn search(
     compiled: &Compiled,
-    domains: Vec<Vec<usize>>,
+    mut domains: Vec<Vec<usize>>,
     budget: usize,
     states_examined: &mut usize,
 ) -> Result<Option<Vec<Vec<usize>>>, SolveError> {
-    let mut pending = vec![domains];
-    while let Some(mut domains) = pending.pop() {
+    struct Decision {
+        index: usize,
+        next: usize,
+        checkpoint: usize,
+    }
+    let mut trail = Vec::new();
+    let mut stack = Vec::new();
+    let mut changed = None;
+    loop {
         if *states_examined == budget {
             return Err(SolveError::Exhausted {
                 budget,
@@ -240,32 +274,48 @@ fn search(
             });
         }
         *states_examined += 1;
-        if !propagate(compiled, &mut domains) {
-            continue;
+        if propagate(compiled, &mut domains, changed, &mut trail) {
+            if changed.is_none() {
+                trail.clear();
+            }
+            let choice = domains
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.len() > 1)
+                .min_by_key(|(i, v)| (v.len(), *i))
+                .map(|(i, _)| i);
+            let Some(index) = choice else {
+                return Ok(Some(domains));
+            };
+            stack.push(Decision {
+                index,
+                next: 0,
+                checkpoint: trail.len(),
+            });
         }
-        let choice = domains
-            .iter()
-            .enumerate()
-            .filter(|(_, values)| values.len() > 1)
-            .min_by_key(|(index, values)| (values.len(), *index))
-            .map(|(index, _)| index);
-        let Some(index) = choice else {
-            return Ok(Some(domains));
-        };
-        for &value in domains[index].iter().rev() {
-            let mut next = domains.clone();
-            next[index] = vec![value];
-            pending.push(next);
+        loop {
+            let Some(d) = stack.last_mut() else {
+                return Ok(None);
+            };
+            for (i, old) in trail.drain(d.checkpoint..).rev() {
+                domains[i] = old;
+            }
+            if let Some(&v) = domains[d.index].get(d.next) {
+                d.next += 1;
+                trail.push((d.index, std::mem::replace(&mut domains[d.index], vec![v])));
+                changed = Some(d.index);
+                break;
+            }
+            stack.pop();
         }
     }
-    Ok(None)
 }
 
 /// Домены после unary и дуговой согласованности, без перебора.
 /// Сохранённое значение может ещё не входить в глобальное решение CSP.
 pub fn viable_domains(problem: &Problem) -> Result<BTreeMap<String, Vec<String>>, SolveError> {
     let (compiled, mut domains) = compile(problem)?;
-    if !propagate(&compiled, &mut domains) {
+    if !propagate(&compiled, &mut domains, None, &mut Vec::new()) {
         return Err(SolveError::Unsat);
     }
     Ok(compiled
@@ -600,6 +650,32 @@ mod tests {
                 states_examined: 2
             })
         );
+    }
+
+    #[test]
+    fn failed_branch_restores_neighbours_before_trying_the_next_value() {
+        let mut p = Problem {
+            variables: ["a", "b", "c"]
+                .into_iter()
+                .map(|id| variable(id, &["0", "1"]))
+                .collect(),
+            unary: vec![],
+            binary: [("a", "b"), ("b", "c"), ("c", "a")]
+                .into_iter()
+                .map(|(left, right)| BinaryConstraint {
+                    left: left.into(),
+                    right: right.into(),
+                    allowed: vec![("0".into(), "1".into()), ("1".into(), "0".into())],
+                })
+                .collect(),
+            max_states: 3,
+        };
+        p.binary[2].allowed.push(("1".into(), "1".into()));
+        let solution = solve(&p).unwrap();
+        assert_eq!(solution.states_examined, 3);
+        assert_eq!(solution.assignment["a"], "1");
+        assert_eq!(solution.assignment["b"], "0");
+        assert_eq!(solution.assignment["c"], "1");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Independent lamella calculation reads the saved course grid.
 //! It never calls the block solver or publishes block changes.
-use crate::api::ApiFailure;
+use crate::api::{ApiFailure, LayoutRequest};
 use crate::domain::WallRun;
 use crate::exchange::ExchangeRequest;
 use crate::lamella::{Lamella, LamellaPlan};
@@ -8,7 +8,7 @@ use crate::layout::Profile;
 use crate::solid_geometry::Mesh;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const EPS: f64 = 1e-7;
 
@@ -38,6 +38,91 @@ pub struct SavedBlock {
     pub grid_end_mm: Option<[f64; 3]>,
 }
 
+struct GridBlock<'a> {
+    id: &'a str,
+    origin_mm: [f64; 3],
+    x_axis: [f64; 3],
+    width_mm: f64,
+    height_mm: f64,
+    course_index: i64,
+    wall_ids: &'a [String],
+    start_mm: [f64; 3],
+    end_mm: [f64; 3],
+}
+
+impl<'a> GridBlock<'a> {
+    fn from_saved(block: &'a SavedBlock, coordinate: impl Fn(f64) -> f64) -> Self {
+        let origin_mm = block.placement.origin_mm.map(&coordinate);
+        let x_axis = block.placement.x_axis;
+        let start_mm = block
+            .grid_start_mm
+            .map_or(origin_mm, |p| p.map(&coordinate));
+        let end_mm = block.grid_end_mm.map_or_else(
+            || {
+                let length = coordinate(block.length_mm);
+                std::array::from_fn(|i| origin_mm[i] + x_axis[i] * length)
+            },
+            |p| p.map(&coordinate),
+        );
+        Self {
+            id: &block.id,
+            origin_mm,
+            x_axis,
+            width_mm: coordinate(block.width_mm),
+            height_mm: coordinate(block.height_mm),
+            course_index: block.course_index,
+            wall_ids: &block.wall_ids,
+            start_mm,
+            end_mm,
+        }
+    }
+}
+
+pub(crate) struct SavedGrid<'a> {
+    blocks: Vec<GridBlock<'a>>,
+    by_wall: HashMap<&'a str, Vec<usize>>,
+    without_wall: Vec<usize>,
+}
+
+impl<'a> SavedGrid<'a> {
+    fn new(blocks: Vec<GridBlock<'a>>) -> Self {
+        let mut by_wall: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut without_wall = Vec::new();
+        for (i, block) in blocks.iter().enumerate() {
+            if block.wall_ids.is_empty() {
+                without_wall.push(i);
+            }
+            for wall in block.wall_ids {
+                let indices = by_wall.entry(wall).or_default();
+                if indices.last() != Some(&i) {
+                    indices.push(i);
+                }
+            }
+        }
+        Self {
+            blocks,
+            by_wall,
+            without_wall,
+        }
+    }
+
+    fn for_run<'b>(&'b self, run: &'b WallRun) -> impl Iterator<Item = &'b GridBlock<'a>> + 'b {
+        let mut seen = HashSet::new();
+        self.without_wall
+            .iter()
+            .copied()
+            .chain(
+                run.sources
+                    .iter()
+                    .filter_map(|source| self.by_wall.get(source.wall_id.as_str()))
+                    .flatten()
+                    .copied()
+                    .filter(move |&index| run.sources.len() == 1 || seen.insert(index)),
+            )
+            .map(|i| &self.blocks[i])
+    }
+}
+
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|i| a[i] * b[i]).sum()
 }
@@ -48,8 +133,9 @@ fn invalid(id: &str, message: &str) -> ApiFailure {
     ApiFailure::new("INVALID_SAVED_BLOCK", message, Some(id.to_owned()))
 }
 
-fn validate(blocks: &[SavedBlock]) -> Result<(), ApiFailure> {
+fn normalized_blocks(blocks: &[SavedBlock]) -> Result<Vec<GridBlock<'_>>, ApiFailure> {
     let mut ids = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(blocks.len());
     for b in blocks {
         if b.id.trim().is_empty() || !ids.insert(&b.id) {
             return Err(invalid(&b.id, "Пустой или повторный ID сохранённого блока"));
@@ -87,21 +173,21 @@ fn validate(blocks: &[SavedBlock]) -> Result<(), ApiFailure> {
                 "Сохранённые точки сетки должны быть парой конечных координат",
             ));
         }
+        normalized.push(GridBlock::from_saved(b, crate::precision::mm));
     }
-    Ok(())
+    Ok(normalized)
 }
 
 /// Continue whole saved modules, not the cut ends beside a beam. If a course
 /// has no whole module, its nearest saved course supplies the bonded phase.
 pub(crate) fn seams(
-    blocks: &[SavedBlock],
+    grid: &SavedGrid<'_>,
     run: &WallRun,
     bottom: f64,
     top: f64,
     course_index: i64,
     profile: &Profile,
-    low: f64,
-    high: f64,
+    [low, high]: [f64; 2],
 ) -> Option<Vec<f64>> {
     let module = profile.ordinary_length_centimm as f64 / 100.0;
     let o = [run.start.x as f64 / 100.0, run.start.y as f64 / 100.0];
@@ -114,24 +200,18 @@ pub(crate) fn seams(
     let v = [-u[1], u[0]];
     let mut references = Vec::new();
     let mut matching_saved = false;
-    for b in blocks {
-        let p = &b.placement;
-        if !b.wall_ids.is_empty() && !run.sources.iter().any(|s| b.wall_ids.contains(&s.wall_id)) {
-            continue;
-        }
-        if (p.x_axis[0] * u[0] + p.x_axis[1] * u[1]).abs() < 1.0 - 1e-6 {
+    for b in grid.for_run(run) {
+        if (b.x_axis[0] * u[0] + b.x_axis[1] * u[1]).abs() < 1.0 - 1e-6 {
             continue;
         }
         if b.wall_ids.is_empty()
-            && ((p.origin_mm[0] - o[0]) * v[0] + (p.origin_mm[1] - o[1]) * v[1]).abs() > 0.01
+            && ((b.origin_mm[0] - o[0]) * v[0] + (b.origin_mm[1] - o[1]) * v[1]).abs() > 0.01
         {
             continue;
         }
         matching_saved = true;
-        let a = b.grid_start_mm.unwrap_or(p.origin_mm);
-        let z = b.grid_end_mm.unwrap_or(std::array::from_fn(|i| {
-            p.origin_mm[i] + p.x_axis[i] * b.length_mm
-        }));
+        let a = b.start_mm;
+        let z = b.end_mm;
         let start = (a[0] - o[0]) * u[0] + (a[1] - o[1]) * u[1];
         let end = (z[0] - o[0]) * u[0] + (z[1] - o[1]) * u[1];
         // Nominal endpoints exclude corner stock extensions. A short remnant
@@ -140,7 +220,7 @@ pub(crate) fn seams(
         if nominal < module - 10.0 - 0.01 || nominal > module + 0.01 {
             continue;
         }
-        let same_course = p.origin_mm[2] < top - EPS && p.origin_mm[2] + b.height_mm > bottom + EPS;
+        let same_course = b.origin_mm[2] < top - EPS && b.origin_mm[2] + b.height_mm > bottom + EPS;
         let distance = if same_course {
             0
         } else {
@@ -204,6 +284,14 @@ pub(crate) fn seams(
 
 pub fn calculate(standard: &ExchangeRequest, profile: &Profile) -> Result<LamellaPlan, ApiFailure> {
     let request = standard.to_layout_request()?;
+    calculate_request(standard, &request, profile)
+}
+
+fn calculate_request(
+    standard: &ExchangeRequest,
+    request: &LayoutRequest,
+    profile: &Profile,
+) -> Result<LamellaPlan, ApiFailure> {
     standard.validate_profile(profile)?;
     let saved = standard.model.saved_blocks.as_deref().ok_or_else(|| {
         ApiFailure::new(
@@ -212,38 +300,46 @@ pub fn calculate(standard: &ExchangeRequest, profile: &Profile) -> Result<Lamell
             None,
         )
     })?;
-    validate(saved)?;
-    let mut normalized = saved.to_vec();
-    for b in &mut normalized {
-        b.placement.origin_mm = b.placement.origin_mm.map(crate::precision::mm);
-        b.length_mm = crate::precision::mm(b.length_mm);
-        b.width_mm = crate::precision::mm(b.width_mm);
-        b.height_mm = crate::precision::mm(b.height_mm);
-        b.grid_start_mm = b.grid_start_mm.map(|p| p.map(crate::precision::mm));
-        b.grid_end_mm = b.grid_end_mm.map(|p| p.map(crate::precision::mm));
-    }
-    let mut plan = crate::lamella::calculate_from_saved(&request, profile, &normalized)?;
-    assign_grid_recesses(&mut plan.lamellas, &normalized);
+    let grid = SavedGrid::new(normalized_blocks(saved)?);
+    let mut plan = crate::lamella::calculate_from_saved(request, profile, &grid)?;
+    assign_recesses(&mut plan.lamellas, &grid.blocks);
     Ok(plan)
 }
 
 pub fn assign_grid_recesses(lamellas: &mut [Lamella], blocks: &[SavedBlock]) {
+    let blocks: Vec<_> = blocks
+        .iter()
+        .map(|block| GridBlock::from_saved(block, |v| v))
+        .collect();
+    assign_recesses(lamellas, &blocks);
+}
+
+fn assign_recesses(lamellas: &mut [Lamella], blocks: &[GridBlock<'_>]) {
+    if lamellas.is_empty() {
+        return;
+    }
+    let mut by_course: HashMap<_, Vec<_>> = HashMap::new();
+    for block in blocks {
+        by_course.entry(block.course_index).or_default().push(block);
+    }
     let quantum = crate::precision::QUANTUM_MM;
     for lamella in lamellas {
         lamella.recess_block_ids.clear();
+        let Some(blocks) = by_course.get(&lamella.course_index) else {
+            continue;
+        };
         let axis = lamella.placement.x_axis;
         let start = dot(lamella.grid_start_mm, axis);
         let end = dot(lamella.grid_end_mm, axis);
         for block in blocks {
-            if block.course_index != lamella.course_index
-                || dot(block.placement.x_axis, axis).abs() < 1.0 - 1e-6
+            if dot(block.x_axis, axis).abs() < 1.0 - 1e-6
                 || (!block.wall_ids.is_empty()
                     && !block
                         .wall_ids
                         .iter()
                         .any(|id| lamella.wall_ids.contains(id)))
                 || dot(
-                    delta(block.placement.origin_mm, lamella.grid_start_mm),
+                    delta(block.origin_mm, lamella.grid_start_mm),
                     lamella.placement.y_axis,
                 )
                 .abs()
@@ -251,27 +347,23 @@ pub fn assign_grid_recesses(lamellas: &mut [Lamella], blocks: &[SavedBlock]) {
             {
                 continue;
             }
-            let a = block.grid_start_mm.unwrap_or(block.placement.origin_mm);
-            let b = block.grid_end_mm.unwrap_or(std::array::from_fn(|i| {
-                block.placement.origin_mm[i] + block.placement.x_axis[i] * block.length_mm
-            }));
-            let a = dot(a, axis);
-            let b = dot(b, axis);
+            let a = dot(block.start_mm, axis);
+            let b = dot(block.end_mm, axis);
             if lamella.recess_limits[0].is_some_and(|limit| a.min(b) < limit - quantum)
                 || lamella.recess_limits[1].is_some_and(|limit| a.max(b) > limit + quantum)
             {
                 continue;
             }
             if end.max(start).min(a.max(b)) - end.min(start).max(a.min(b)) > quantum {
-                lamella.recess_block_ids.insert(block.id.clone());
+                lamella.recess_block_ids.insert(block.id.to_owned());
             }
         }
     }
 }
 
 pub fn export(standard: &ExchangeRequest, profile: &Profile) -> Result<Value, ApiFailure> {
-    let plan = calculate(standard, profile)?;
     let request = standard.to_layout_request()?;
+    let plan = calculate_request(standard, &request, profile)?;
     let mut result = crate::exchange::success_result_with_warnings(
         standard,
         vec![],

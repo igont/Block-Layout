@@ -36,11 +36,14 @@ pub struct RawBeam {
 }
 
 fn beam_is_inclined(beam: &RawBeam) -> bool {
-    (beam.end.x_mm - beam.start.x_mm).hypot(beam.end.y_mm - beam.start.y_mm) > EPS
-        && ((beam.bottom_end_mm - beam.bottom_start_mm).abs() > EPS
-            || beam.height_direction_x.abs() > EPS
-            || beam.height_direction_y.abs() > EPS
-            || (beam.height_direction_z.abs() - 1.0).abs() > EPS)
+    crate::effective_geometry::inclined(
+        [
+            beam.end.x_mm - beam.start.x_mm,
+            beam.end.y_mm - beam.start.y_mm,
+            beam.bottom_end_mm - beam.bottom_start_mm,
+        ],
+        [beam.height_direction_x, beam.height_direction_y],
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -282,7 +285,11 @@ fn nominal_beam_body_u(
     let Ok(Some(residue)) = crate::grid::joint_residue(course_index, run) else {
         return physical_u;
     };
-    nominal_axis_bounds(physical_u, (start.u.min(end.u), start.u.max(end.u)), residue as f64)
+    nominal_axis_bounds(
+        physical_u,
+        (start.u.min(end.u), start.u.max(end.u)),
+        residue as f64,
+    )
 }
 
 /// Общая нормализация уже закодированного припуска шипов источника.
@@ -496,12 +503,9 @@ fn beam_point(frame: &Frame, global: Vec3) -> Local3 {
 fn clipped_beam(
     frame: &Frame,
     beam: &RawBeam,
-    u_low: f64,
-    u_high: f64,
-    v_low: f64,
-    v_high: f64,
-    z_low: f64,
-    z_high: f64,
+    [u_low, u_high]: [f64; 2],
+    [v_low, v_high]: [f64; 2],
+    [z_low, z_high]: [f64; 2],
 ) -> Vec<Local3> {
     let (axis, height, width, axis_length) = beam_axes(beam).unwrap();
     let origin = Vec3 {
@@ -632,35 +636,6 @@ fn positive_volume(points: &[Local3]) -> bool {
         > EPS * normal.norm()
 }
 
-/// Project an actual beam/course collision onto the block axis. The points
-/// describe the collision only; the returned interval splits whole FB parts.
-/// No clipped material or sloping FB face is produced by this operation.
-pub(crate) fn beam_block_interval(
-    beam: &RawBeam,
-    start: Point,
-    direction: (f64, f64),
-    length_centimm: i64,
-    width_mm: f64,
-    bottom_mm: f64,
-    top_mm: f64,
-) -> Result<Option<Interval>, ConstraintError> {
-    if beam_axes(beam).is_none() || !beam.width_mm.is_finite() || beam.width_mm <= 0.0
-        || !beam.height_mm.is_finite() || beam.height_mm <= 0.0 {
-        return Err(error(&beam.id, "Некорректные оси исходной балки для укорочения FB"));
-    }
-    let frame = Frame {
-        start,
-        ux: direction.0,
-        uy: direction.1,
-        length: length_centimm as f64,
-        half_thickness: width_mm * SCALE / 2.0,
-    };
-    let points = clipped_beam(&frame, beam, 0.0, frame.length,
-        -frame.half_thickness, frame.half_thickness, bottom_mm * SCALE, top_mm * SCALE);
-    if !positive_volume(&points) { return Ok(None); }
-    Ok(bounds3(&points).and_then(|(low, high)| outer_interval(low, high, frame.length)))
-}
-
 fn beam_contains(frame: &Frame, beam: &RawBeam, point: Local3) -> bool {
     let (axis, height, width, axis_length) = beam_axes(beam).unwrap();
     let origin = Vec3 {
@@ -721,8 +696,13 @@ impl ConstraintEvidence {
                 if u_high - u_low <= EPS || v_high - v_low <= EPS {
                     return Relation::None;
                 }
-                let clipped =
-                    clipped_beam(frame, beam, u_low, u_high, v_low, v_high, z_low, z_high);
+                let clipped = clipped_beam(
+                    frame,
+                    beam,
+                    [u_low, u_high],
+                    [v_low, v_high],
+                    [z_low, z_high],
+                );
                 if !positive_volume(&clipped) {
                     return Relation::None;
                 }
@@ -863,12 +843,18 @@ impl Constraints {
             let points = clipped_beam(
                 frame,
                 beam,
-                solid.u.start.max(source_u.start) as f64,
-                solid.u.end.min(source_u.end) as f64,
-                (solid.v.start as f64).max(-frame.half_thickness),
-                (solid.v.end as f64).min(frame.half_thickness),
-                solid.z.start.max(evidence.course_z) as f64,
-                solid.z.end.min(evidence.course_z + evidence.course_height) as f64,
+                [
+                    solid.u.start.max(source_u.start) as f64,
+                    solid.u.end.min(source_u.end) as f64,
+                ],
+                [
+                    (solid.v.start as f64).max(-frame.half_thickness),
+                    (solid.v.end as f64).min(frame.half_thickness),
+                ],
+                [
+                    solid.z.start.max(evidence.course_z) as f64,
+                    solid.z.end.min(evidence.course_z + evidence.course_height) as f64,
+                ],
             );
             let grid_span = |coordinate: fn(&Local3) -> f64| -> Result<Interval, ConstraintError> {
                 let low = points.iter().map(coordinate).fold(f64::INFINITY, f64::min);
@@ -1077,7 +1063,8 @@ pub fn build_constraints_with_policy(
             errors.push(error(&opening.id, "Некорректная геометрия проёма"));
         }
     }
-    for beam in beams {
+    let beams: Vec<_> = beams.iter().filter(|b| !beam_is_inclined(b)).collect();
+    for &beam in &beams {
         if beam.id.is_empty()
             || !valid_point(beam.start)
             || !valid_point(beam.end)
@@ -1101,18 +1088,13 @@ pub fn build_constraints_with_policy(
                 <= EPS
         {
             errors.push(error(&beam.id, "Некорректная геометрия балки"));
-        } else if !beam_is_inclined(beam)
-            && (beam_axes(beam).is_none()
-                || (beam.top_start_mm
-                    - beam.bottom_start_mm
-                    - beam.height_mm * beam.height_direction_z)
-                    .abs()
-                    > 0.01
-                || (beam.top_end_mm
-                    - beam.bottom_end_mm
-                    - beam.height_mm * beam.height_direction_z)
-                    .abs()
-                    > 0.01)
+        } else if beam_axes(beam).is_none()
+            || (beam.top_start_mm - beam.bottom_start_mm - beam.height_mm * beam.height_direction_z)
+                .abs()
+                > 0.01
+            || (beam.top_end_mm - beam.bottom_end_mm - beam.height_mm * beam.height_direction_z)
+                .abs()
+                > 0.01
         {
             errors.push(unsupported_beam(&beam.id));
         }
@@ -1171,11 +1153,31 @@ pub fn build_constraints_with_policy(
     let mut opening_runs: HashMap<(&str, i64), HashSet<&str>> = HashMap::new();
     let mut run_sections: HashMap<(String, i64), (Interval, Interval)> = HashMap::new();
 
+    let walls: HashMap<_, _> = topology.walls.iter().map(|w| (w.id.as_str(), w)).collect();
     for course in &topology.courses {
+        let course_beams: Vec<_> = beams
+            .iter()
+            .copied()
+            .filter(|b| {
+                let min = b
+                    .bottom_start_mm
+                    .min(b.bottom_end_mm)
+                    .min(b.top_start_mm)
+                    .min(b.top_end_mm);
+                let max = b
+                    .bottom_start_mm
+                    .max(b.bottom_end_mm)
+                    .max(b.top_start_mm)
+                    .max(b.top_end_mm);
+                // Include the 0.01 mm frame tolerance at both boundaries.
+                min * SCALE <= (course.z + course_height) as f64 + 1.0
+                    && max * SCALE >= course.z as f64 - 1.0
+            })
+            .collect();
         for run in &course.runs {
             let mut source_frames = Vec::new();
             for source in &run.sources {
-                let Some(wall) = topology.walls.iter().find(|w| w.id == source.wall_id) else {
+                let Some(wall) = walls.get(source.wall_id.as_str()) else {
                     errors.push(error(
                         &source.wall_id,
                         "Для источника прогона отсутствует стена",
@@ -1303,7 +1305,9 @@ pub fn build_constraints_with_policy(
                 if course.z as f64 >= top_centimm
                     && opening_width <= 150_000.0 + EPS
                     && row >= 0.0
-                    && flat_top && row < (row_count * 2) as f64 && row as i64 % 2 == 0
+                    && flat_top
+                    && row < (row_count * 2) as f64
+                    && row as i64 % 2 == 0
                 {
                     if let Some(span) = interval(lo, hi, frame.length) {
                         let left_support = (lo + EPS >= support as f64)
@@ -1323,12 +1327,9 @@ pub fn build_constraints_with_policy(
                     }
                 }
             }
-            for beam in beams {
+            for &beam in &course_beams {
                 let dx = beam.end.x_mm - beam.start.x_mm;
                 let dy = beam.end.y_mm - beam.start.y_mm;
-                if beam_is_inclined(beam) {
-                    continue;
-                }
                 let axial = (dx * frame.ux + dy * frame.uy).abs();
                 let across = (-dx * frame.uy + dy * frame.ux).abs();
                 let orientation = if dx.hypot(dy) <= EPS {
@@ -1360,17 +1361,20 @@ pub fn build_constraints_with_policy(
                             (a.u / SCALE, a.v / SCALE),
                             (b.u / SCALE, b.v / SCALE),
                             source_frame.half_thickness / SCALE,
-                        ).is_some()
-                    } else { false };
+                        )
+                        .is_some()
+                    } else {
+                        false
+                    };
                     let clipped = clipped_beam(
                         source_frame,
                         beam,
-                        *from,
-                        *to,
-                        -source_frame.half_thickness,
-                        source_frame.half_thickness,
-                        course.z as f64 - z_scan_clearance,
-                        (course.z + course_height) as f64 + z_scan_clearance,
+                        [*from, *to],
+                        [-source_frame.half_thickness, source_frame.half_thickness],
+                        [
+                            course.z as f64 - z_scan_clearance,
+                            (course.z + course_height) as f64 + z_scan_clearance,
+                        ],
                     );
                     let Some((mut low_u, mut high_u)) = bounds3(&clipped) else {
                         continue;
@@ -1405,12 +1409,18 @@ pub fn build_constraints_with_policy(
                                 geometry: EvidenceGeometry::Beam {
                                     beam: beam.clone(),
                                     frame: *source_frame,
-                                    source_u: Interval { start: *from as i64, end: *to as i64 },
+                                    source_u: Interval {
+                                        start: *from as i64,
+                                        end: *to as i64,
+                                    },
                                     assembly_envelope: None,
                                     perpendicular_cut: Some(LocalBox {
-                                        u_low: low_u, u_high: high_u,
-                                        v_low: low_v, v_high: high_v,
-                                        z_low: low_z, z_high: high_z,
+                                        u_low: low_u,
+                                        u_high: high_u,
+                                        v_low: low_v,
+                                        v_high: high_v,
+                                        z_low: low_z,
+                                        z_high: high_z,
                                     }),
                                 },
                             });
@@ -1776,40 +1786,6 @@ mod tests {
     }
 
     #[test]
-    fn inclined_collision_interval_uses_source_height_frame_and_ignores_contact() {
-        let mut source = beam(raw(0.0, 0.0), raw(640.0, 0.0), 100.0);
-        let axis_length = 640.0_f64.hypot(200.0);
-        source.bottom_start_mm = -100.0;
-        source.bottom_end_mm = 100.0;
-        source.height_mm = 50.0;
-        source.height_direction_x = -200.0/axis_length;
-        source.height_direction_z = 640.0/axis_length;
-        let interval = |b: &RawBeam| beam_block_interval(b, Point {x:0,y:0},
-            (1.0, 0.0), 64_000, 193.0, 0.0, 63.0);
-        let expected = interval(&source).unwrap();
-        assert!(expected.is_some());
-        let mut inverted = source.clone();
-        inverted.start.x_mm += source.height_direction_x*source.height_mm;
-        inverted.end.x_mm += source.height_direction_x*source.height_mm;
-        inverted.bottom_start_mm += source.height_direction_z*source.height_mm;
-        inverted.bottom_end_mm += source.height_direction_z*source.height_mm;
-        inverted.height_direction_x *= -1.0;
-        inverted.height_direction_z *= -1.0;
-        assert_eq!(interval(&inverted).unwrap(), expected);
-        let mut touching = source.clone();
-        touching.bottom_start_mm = 63.0;
-        touching.bottom_end_mm = 263.0;
-        assert_eq!(interval(&touching).unwrap(), None);
-        let mut outside = source.clone();
-        outside.start.y_mm = 200.0;
-        outside.end.y_mm = 200.0;
-        assert_eq!(interval(&outside).unwrap(), None);
-        let mut invalid = source.clone();
-        invalid.height_direction_z = 0.0;
-        assert_eq!(interval(&invalid).unwrap_err().source_id, "beam");
-    }
-
-    #[test]
     fn touching_course_or_wall_does_not_mask() {
         let outside = beam(raw(1000.0, 200.0), raw(2000.0, 200.0), 200.0);
         let result =
@@ -1956,7 +1932,14 @@ mod tests {
         exact.top_start_mm = 148.0;
         exact.top_end_mm = 148.0;
         let expected = build_constraints(&topology, &[exact.clone()], &[], 200.0, 300.0).unwrap();
-        assert_eq!(expected.masks.iter().map(|m| m.course_index).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            expected
+                .masks
+                .iter()
+                .map(|m| m.course_index)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
         assert_eq!(expected.lintel_candidates[0].course_index, 2);
         for noise in [-2e-12, 2e-12] {
             let mut input = exact.clone();
@@ -1965,9 +1948,14 @@ mod tests {
             input.top_start_mm += noise;
             input.top_end_mm += noise;
             let original = input.clone();
-            let actual = build_constraints(&topology, std::slice::from_ref(&input), &[], 200.0, 300.0).unwrap();
+            let actual =
+                build_constraints(&topology, std::slice::from_ref(&input), &[], 200.0, 300.0)
+                    .unwrap();
             assert_eq!(actual.masks, expected.masks, "noise {noise}");
-            assert_eq!(actual.lintel_candidates, expected.lintel_candidates, "noise {noise}");
+            assert_eq!(
+                actual.lintel_candidates, expected.lintel_candidates,
+                "noise {noise}"
+            );
             assert_eq!(input, original);
         }
         // A real displacement of one coordinate quantum still expands outwards.
@@ -1976,7 +1964,14 @@ mod tests {
         exact.top_start_mm += 0.01;
         exact.top_end_mm += 0.01;
         let expanded = build_constraints(&topology, &[exact], &[], 200.0, 300.0).unwrap();
-        assert_eq!(expanded.masks.iter().map(|m| m.course_index).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            expanded
+                .masks
+                .iter()
+                .map(|m| m.course_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
         assert_eq!(expanded.lintel_candidates[0].course_index, 3);
     }
 
@@ -1984,7 +1979,9 @@ mod tests {
     fn decimal_course_origin_does_not_lose_the_first_lintel_row() {
         let mut topology = topology();
         topology.z0 = 193_101;
-        for course in &mut topology.courses { course.z += topology.z0; }
+        for course in &mut topology.courses {
+            course.z += topology.z0;
+        }
         for wall in &mut topology.walls {
             wall.bottom_start += topology.z0;
             wall.bottom_end += topology.z0;
@@ -2100,6 +2097,7 @@ mod tests {
     #[test]
     fn inclined_height_direction_is_ignored_without_geometry_error() {
         let mut beam = beam(raw(1000.0, 0.0), raw(2000.0, 0.0), 200.0);
+        beam.height_direction_y = 0.6;
         beam.height_direction_z = 0.8;
         let result = build_constraints(&topology(), &[], &[beam], 200.0, 300.0).unwrap();
         assert!(result.masks.is_empty());
@@ -2219,9 +2217,25 @@ mod tests {
             .iter()
             .filter(|mask| mask.course_index == 0 && mask.source == MaskSource::Beam("beam".into()))
             .collect();
-        assert_eq!(beam_masks.iter().map(|mask| mask.interval).collect::<Vec<_>>(),
-            vec![Interval {start:185_000,end:200_000}, Interval {start:200_000,end:215_000}]);
-        assert!(beam_masks.iter().all(|mask| mask.coverage == MaskCoverage::FullSectionVoid));
+        assert_eq!(
+            beam_masks
+                .iter()
+                .map(|mask| mask.interval)
+                .collect::<Vec<_>>(),
+            vec![
+                Interval {
+                    start: 185_000,
+                    end: 200_000
+                },
+                Interval {
+                    start: 200_000,
+                    end: 215_000
+                }
+            ]
+        );
+        assert!(beam_masks
+            .iter()
+            .all(|mask| mask.coverage == MaskCoverage::FullSectionVoid));
         assert!(result.masks.iter().all(|mask| mask.run_id == "run"));
         let longitudinal = beam(raw(1500.0, 0.0), raw(2500.0, 0.0), 200.0);
         let expanded = build_constraints_with_policy(
@@ -2342,10 +2356,19 @@ mod tests {
                 let mut source = opening();
                 source.end = raw(end, 0.);
                 let actual = build_constraints(&short, &[source], &[], 200., 200.).unwrap();
-                let expected: Vec<_> = requested.into_iter()
-                    .filter(|index| *index <= available as i64).collect();
-                assert_eq!(actual.lintel_candidates.iter().map(|c| c.course_index)
-                    .collect::<Vec<_>>(), expected, "available={available}, end={end}");
+                let expected: Vec<_> = requested
+                    .into_iter()
+                    .filter(|index| *index <= available as i64)
+                    .collect();
+                assert_eq!(
+                    actual
+                        .lintel_candidates
+                        .iter()
+                        .map(|c| c.course_index)
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "available={available}, end={end}"
+                );
             }
         }
     }
@@ -2482,7 +2505,10 @@ mod tests {
                 .unwrap(),
             Exclusion::None
         );
-        assert_eq!(constraints.classify_assembly_box("run", 0, whole).unwrap(), Exclusion::None);
+        assert_eq!(
+            constraints.classify_assembly_box("run", 0, whole).unwrap(),
+            Exclusion::None
+        );
         assert!(constraints.masks.is_empty());
         assert_eq!(
             constraints
@@ -2614,7 +2640,9 @@ mod tests {
         };
         assert_eq!(
             result.classify_assembly_box("run", 0, outside).unwrap(),
-            Exclusion::FullVoid { source_ids: vec!["beam:beam".into()] }
+            Exclusion::FullVoid {
+                source_ids: vec!["beam:beam".into()]
+            }
         );
     }
 
@@ -2658,7 +2686,10 @@ mod tests {
             result.classify_box("run", 1, above).unwrap(),
             Exclusion::None
         );
-        assert_eq!(result.classify_assembly_box("run", 1, above).unwrap(), Exclusion::None);
+        assert_eq!(
+            result.classify_assembly_box("run", 1, above).unwrap(),
+            Exclusion::None
+        );
         assert!(!result.masks.iter().any(|mask| mask.course_index == 1));
     }
 
@@ -2780,7 +2811,10 @@ mod tests {
         assert!(constraints.lintel_candidates.is_empty());
         assert!(constraints.masks.iter().all(|mask| mask.course_index == 0));
         let above = SolidBox {
-            u: Interval { start: 142_000, end: 158_000 },
+            u: Interval {
+                start: 142_000,
+                end: 158_000,
+            },
             z: Interval {
                 start: 15_000,
                 end: 20_000,
@@ -2789,7 +2823,9 @@ mod tests {
         };
         assert_eq!(
             constraints.classify_assembly_box("run", 0, above).unwrap(),
-            Exclusion::FullVoid { source_ids: vec!["beam:beam".into()] }
+            Exclusion::FullVoid {
+                source_ids: vec!["beam:beam".into()]
+            }
         );
         let beside = SolidBox {
             u: Interval {
@@ -2902,7 +2938,7 @@ mod tests {
             let result = build_constraints_with_policy(
                 &topology,
                 &[],
-                &[source.clone()],
+                std::slice::from_ref(&source),
                 200.0,
                 300.0,
                 policy,

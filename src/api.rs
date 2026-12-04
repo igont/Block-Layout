@@ -120,6 +120,8 @@ pub enum LayoutResponse<T: Serialize> {
         profile_revision: String,
         catalog_version: String,
         blocks: Vec<T>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<ApiFailure>,
         elapsed_ms: u128,
     },
     Failure {
@@ -138,12 +140,20 @@ impl LayoutRequest {
     pub fn normalized(&self) -> Self {
         let mut result = self.clone();
         result.z0_mm = crate::precision::mm(result.z0_mm);
-        for volume in result.wall_volumes.iter_mut().chain(&mut result.opening_volumes) {
+        for volume in result
+            .wall_volumes
+            .iter_mut()
+            .chain(&mut result.opening_volumes)
+        {
             for value in [
-                &mut volume.start_xmm, &mut volume.start_ymm,
-                &mut volume.end_xmm, &mut volume.end_ymm,
-                &mut volume.start_bottom_zmm, &mut volume.end_bottom_zmm,
-                &mut volume.start_top_zmm, &mut volume.end_top_zmm,
+                &mut volume.start_xmm,
+                &mut volume.start_ymm,
+                &mut volume.end_xmm,
+                &mut volume.end_ymm,
+                &mut volume.start_bottom_zmm,
+                &mut volume.end_bottom_zmm,
+                &mut volume.start_top_zmm,
+                &mut volume.end_top_zmm,
                 &mut volume.thickness_mm,
             ] {
                 *value = crate::precision::mm(*value);
@@ -151,13 +161,21 @@ impl LayoutRequest {
         }
         for beam in &mut result.beams {
             for value in [
-                &mut beam.start_xmm, &mut beam.start_ymm, &mut beam.start_zmm,
-                &mut beam.end_xmm, &mut beam.end_ymm, &mut beam.end_zmm,
-                &mut beam.geometry.width_mm, &mut beam.geometry.height_mm,
+                &mut beam.start_xmm,
+                &mut beam.start_ymm,
+                &mut beam.start_zmm,
+                &mut beam.end_xmm,
+                &mut beam.end_ymm,
+                &mut beam.end_zmm,
+                &mut beam.geometry.width_mm,
+                &mut beam.geometry.height_mm,
             ] {
                 *value = crate::precision::mm(*value);
             }
         }
+        result
+            .beams
+            .retain(|b| !crate::effective_geometry::inclined_beam(b));
         result
     }
 

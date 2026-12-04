@@ -6,6 +6,24 @@ use serde_json::{json, Value};
 
 pub const BEAM_RULE: &str = "horizontal_beam_320_to_315";
 
+/// A sloped axis or rolled cross section does not participate in FB layout.
+/// A vertical post has no horizontal axis and remains a supported obstacle.
+pub(crate) fn inclined(axis: [f64; 3], height_xy: [f64; 2]) -> bool {
+    const EPS: f64 = 1e-7;
+    axis[0].hypot(axis[1]) > EPS && (axis[2].abs() > EPS || height_xy.iter().any(|x| x.abs() > EPS))
+}
+
+pub(crate) fn inclined_beam(b: &Beam) -> bool {
+    inclined(
+        [
+            b.end_xmm - b.start_xmm,
+            b.end_ymm - b.start_ymm,
+            b.end_zmm - b.start_zmm,
+        ],
+        [b.geometry.height_direction_x, b.geometry.height_direction_y],
+    )
+}
+
 pub(crate) fn horizontal(beam: &Beam) -> bool {
     let geometry = &beam.geometry;
     geometry.height_direction_x.abs() < 1e-7
@@ -15,15 +33,27 @@ pub(crate) fn horizontal(beam: &Beam) -> bool {
 }
 
 pub(crate) fn beam_abutments(request: &LayoutRequest) -> Vec<BeamAbutment> {
-    request.beams.iter().filter(|beam| horizontal(beam)).filter_map(|beam| {
-        let other_z = beam.start_zmm + beam.geometry.height_direction_z * beam.geometry.height_mm;
-        BeamAbutment::new(
-            RawPoint { x_mm: beam.start_xmm, y_mm: beam.start_ymm },
-            RawPoint { x_mm: beam.end_xmm, y_mm: beam.end_ymm },
-            beam.start_zmm.min(other_z),
-            beam.start_zmm.max(other_z),
-        )
-    }).collect()
+    request
+        .beams
+        .iter()
+        .filter(|beam| horizontal(beam))
+        .filter_map(|beam| {
+            let other_z =
+                beam.start_zmm + beam.geometry.height_direction_z * beam.geometry.height_mm;
+            BeamAbutment::new(
+                RawPoint {
+                    x_mm: beam.start_xmm,
+                    y_mm: beam.start_ymm,
+                },
+                RawPoint {
+                    x_mm: beam.end_xmm,
+                    y_mm: beam.end_ymm,
+                },
+                beam.start_zmm.min(other_z),
+                beam.start_zmm.max(other_z),
+            )
+        })
+        .collect()
 }
 
 /// Normalize a cloned snapshot once before any beam constraints or body clipping.
@@ -58,8 +88,10 @@ pub fn beam_adjustments(request: &LayoutRequest) -> Vec<Value> {
 
 pub(crate) fn normalize_openings(request: &mut LayoutRequest, course_height: f64) {
     for opening in &mut request.opening_volumes {
-        if !opening.is_outside && opening.start_bottom_zmm.abs() < 0.01
-            && opening.end_bottom_zmm.abs() < 0.01 {
+        if !opening.is_outside
+            && opening.start_bottom_zmm.abs() < 0.01
+            && opening.end_bottom_zmm.abs() < 0.01
+        {
             opening.start_bottom_zmm = -2.0 * course_height;
             opening.end_bottom_zmm = opening.start_bottom_zmm;
         }
@@ -67,7 +99,10 @@ pub(crate) fn normalize_openings(request: &mut LayoutRequest, course_height: f64
 }
 
 pub(crate) fn is_fb_opening(opening: &Volume) -> bool {
-    matches!(opening.opening_type.as_str(), "OPENING" | "CONSOLE" | "WINDOW" | "DOOR")
+    matches!(
+        opening.opening_type.as_str(),
+        "OPENING" | "CONSOLE" | "WINDOW" | "DOOR"
+    )
 }
 
 /// The part of a wall opening that clears a full course, in local centimillimeters.
@@ -83,8 +118,11 @@ pub(crate) fn opening_course_interval(
     let zb = opening.end_bottom_zmm;
     let ha = opening.start_top_zmm;
     let hb = opening.end_top_zmm;
-    if (av - bv).abs() > 0.02 || av.abs() > half_width + 0.02
-        || top <= za.min(zb) + EPS || bottom >= ha.max(hb) - EPS {
+    if (av - bv).abs() > 0.02
+        || av.abs() > half_width + 0.02
+        || top <= za.min(zb) + EPS
+        || bottom >= ha.max(hb) - EPS
+    {
         return None;
     }
     let quantize = |x: f64| (x * 100.0).round() as i64;
@@ -93,11 +131,19 @@ pub(crate) fn opening_course_interval(
     let mut high = quantize(a.max(b));
     if (ha - hb).abs() > EPS && bottom > ha.min(hb) {
         let x = crossing(bottom, ha, hb);
-        if (hb > ha) == (b > a) { low = x; } else { high = x; }
+        if (hb > ha) == (b > a) {
+            low = x;
+        } else {
+            high = x;
+        }
     }
     if (za - zb).abs() > EPS && top < za.max(zb) {
         let x = crossing(top, za, zb);
-        if (zb > za) == (b > a) { high = high.min(x); } else { low = low.max(x); }
+        if (zb > za) == (b > a) {
+            high = high.min(x);
+        } else {
+            low = low.max(x);
+        }
     }
     (low < high).then_some((low, high))
 }

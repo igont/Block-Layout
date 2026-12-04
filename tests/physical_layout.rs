@@ -1,10 +1,15 @@
 use fb_layout::{
-    api::LayoutRequest, layout::Profile, materialize::materialize as render_final_parts, solid_geometry::volume,
+    api::LayoutRequest, layout::Profile, materialize::materialize as render_final_parts,
+    solid_geometry::volume,
 };
 use serde_json::json;
 
 // Fixtures describe raw stock; only the geometry owner finalizes it before rendering.
-fn materialize(request: &LayoutRequest, blocks: &[fb_layout::layout::Block], profile: &Profile) -> Result<fb_layout::materialize::Materialized, fb_layout::api::ApiFailure> {
+fn materialize(
+    request: &LayoutRequest,
+    blocks: &[fb_layout::layout::Block],
+    profile: &Profile,
+) -> Result<fb_layout::materialize::Materialized, fb_layout::api::ApiFailure> {
     let finished = fb_layout::layout::finalize_parts(request, profile, blocks)?;
     render_final_parts(request, &finished, profile)
 }
@@ -29,8 +34,18 @@ fn block(length_mm: i64) -> fb_layout::layout::Block {
 fn ordinary_cut_exports_finished_stock_without_hidden_geometry() {
     let r = request(440.0, json!([]));
     let mut part = block(440);
-    part.ends = fb_layout::end_state::EndStates::from_flags(part.hide_spikes_left(), part.hide_spikes_right(), part.natural_end_left(), false);
-    part.ends = fb_layout::end_state::EndStates::from_flags(part.hide_spikes_left(), true, part.natural_end_left(), part.natural_end_right());
+    part.ends = fb_layout::end_state::EndStates::from_flags(
+        part.hide_spikes_left(),
+        part.hide_spikes_right(),
+        part.natural_end_left(),
+        false,
+    );
+    part.ends = fb_layout::end_state::EndStates::from_flags(
+        part.hide_spikes_left(),
+        true,
+        part.natural_end_left(),
+        part.natural_end_right(),
+    );
     let rendered = materialize(&r, &[part], &profile()).unwrap();
     let body = &rendered.physical.blocks[0];
     let actual: f64 = body.bodies.iter().map(volume).sum();
@@ -98,7 +113,13 @@ fn all_opening_types_cut_ordinary_special_and_glued_parts() {
                 candidate.is_bridge = true;
             }
             let rendered = materialize(&r, &[candidate], &profile()).unwrap();
-            let actual: f64 = rendered.physical.blocks.iter().flat_map(|b| &b.bodies).map(volume).sum();
+            let actual: f64 = rendered
+                .physical
+                .blocks
+                .iter()
+                .flat_map(|b| &b.bodies)
+                .map(volume)
+                .sum();
             assert!(
                 (actual - 470.0 * 193.0 * 63.0).abs() < 1e-4,
                 "{kind}/{detail}: {actual}"
@@ -116,8 +137,14 @@ fn opening_cut_at_one_end_preserves_other_end_and_exact_length() {
     let block = block(640);
     for (from, to, _left, _right) in [(0.0, 320.0, true, false), (320.0, 640.0, false, true)] {
         r.opening_volumes = vec![opening("WINDOW", from, to)];
-        let rendered = materialize(&r, &[block.clone()], &profile()).unwrap();
-        let actual: f64 = rendered.physical.blocks.iter().flat_map(|b| &b.bodies).map(volume).sum();
+        let rendered = materialize(&r, std::slice::from_ref(&block), &profile()).unwrap();
+        let actual: f64 = rendered
+            .physical
+            .blocks
+            .iter()
+            .flat_map(|b| &b.bodies)
+            .map(volume)
+            .sum();
         assert!((actual - 315.0 * 193.0 * 63.0).abs() < 1e-4);
         assert_eq!(
             rendered.exchange_blocks[0]["spikes_removed"],
@@ -127,11 +154,11 @@ fn opening_cut_at_one_end_preserves_other_end_and_exact_length() {
 }
 
 #[test]
-fn inclined_beam_axis_or_height_direction_shortens_only_at_vertical_planes() {
+fn inclined_beams_do_not_change_material_or_processing() {
     let block = block(640);
-    let tilted_length=1000.0_f64.hypot(20.0);
+    let tilted_length = 1000.0_f64.hypot(20.0);
     for (end_z, height_x, height_y, height_z) in [
-        (20.0, 0.0, -20.0/tilted_length, 1000.0/tilted_length),
+        (20.0, 0.0, -20.0 / tilted_length, 1000.0 / tilted_length),
         (0.0, 0.1, 0.0, 0.99_f64.sqrt()),
     ] {
         let r = request(
@@ -140,17 +167,30 @@ fn inclined_beam_axis_or_height_direction_shortens_only_at_vertical_planes() {
             "endXmm":320,"endYmm":500,"endZmm":end_z,
             "geometry":{"widthMm":160,"heightMm":63,"heightDirectionX":height_x,"heightDirectionY":height_y,"heightDirectionZ":height_z}}]),
         );
-        let rendered = materialize(&r, &[block.clone()], &profile()).unwrap();
-        let actual: f64 = rendered.physical.blocks.iter().flat_map(|b| &b.bodies).map(volume).sum();
-        let half_width_x=if height_x==0.0 {80.0} else {80.0*height_z};
-        let low=((320.0-half_width_x)*100.0).floor()/100.0;
-        let high=((320.0+half_width_x+63.0*height_x)*100.0).ceil()/100.0;
-        assert!((actual - (630.0-(high-low)) * 193.0 * 63.0).abs() < 1e-4);
-        assert_eq!(rendered.physical.blocks.len(), 2);
-        assert_eq!(rendered.exchange_blocks[0]["natural_end_right"], false);
-        assert_eq!(rendered.exchange_blocks[1]["natural_end_left"], false);
-        assert!(rendered.physical.blocks.iter().flat_map(|b| &b.bodies).flat_map(|m| &m.vertices)
-            .all(|p| p[2].abs()<1e-7 || (p[2]-63.0).abs()<1e-7));
+        let rendered = materialize(&r, std::slice::from_ref(&block), &profile()).unwrap();
+        let actual: f64 = rendered
+            .physical
+            .blocks
+            .iter()
+            .flat_map(|b| &b.bodies)
+            .map(volume)
+            .sum();
+        assert!((actual - 630.0 * 193.0 * 63.0).abs() < 1e-4);
+        assert_eq!(rendered.physical.blocks.len(), 1);
+        let without = materialize(
+            &request(640.0, json!([])),
+            std::slice::from_ref(&block),
+            &profile(),
+        )
+        .unwrap();
+        assert_eq!(rendered.exchange_blocks, without.exchange_blocks);
+        assert!(rendered
+            .physical
+            .blocks
+            .iter()
+            .flat_map(|b| &b.bodies)
+            .flat_map(|m| &m.vertices)
+            .all(|p| p[2].abs() < 1e-7 || (p[2] - 63.0).abs() < 1e-7));
     }
 }
 
@@ -168,14 +208,28 @@ fn downward_vertical_beam_height_matches_upward_physical_extents() {
             r.beams = request(640.0, json!([{"guid":"beam","startXmm":sx,"startYmm":sy,"startZmm":axis_z,
                 "endXmm":ex,"endYmm":ey,"endZmm":axis_z,
                 "geometry":{"widthMm":193,"heightMm":315,"heightDirectionX":0,"heightDirectionY":0,"heightDirectionZ":direction_z}}])).beams;
-            let rendered = materialize(&r, &[block.clone()], &profile()).unwrap();
-            let actual: f64 = rendered.physical.blocks.iter().flat_map(|b| &b.bodies).map(volume).sum();
-            let remaining_length = if transverse { 640.0 - 193.0 - 10.0 } else { 315.0 };
+            let rendered = materialize(&r, std::slice::from_ref(&block), &profile()).unwrap();
+            let actual: f64 = rendered
+                .physical
+                .blocks
+                .iter()
+                .flat_map(|b| &b.bodies)
+                .map(volume)
+                .sum();
+            let remaining_length = if transverse {
+                640.0 - 193.0 - 10.0
+            } else {
+                315.0
+            };
             assert!(
                 (actual - remaining_length * 193.0 * 63.0).abs() < 1e-4,
                 "axis_z={axis_z}, direction_z={direction_z}, transverse={transverse}: {actual}"
             );
-            assert!(rendered.exchange_blocks.iter().all(|b| b["cuts"].as_array().unwrap().iter().all(|c| c["kind"] != "box_cut")));
+            assert!(rendered.exchange_blocks.iter().all(|b| b["cuts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["kind"] != "box_cut")));
         }
     }
 }
@@ -188,24 +242,41 @@ fn opening_cuts_node_profile_and_removes_fully_consumed_components() {
     node.product_key = Some("Type1".into());
     node.cuts = vec!["Type1:x1:y1:w".into()];
     let original = materialize(&r, &[node.clone()], &profile()).unwrap();
-    let before: f64 = original.physical.blocks.iter().flat_map(|b| &b.bodies).map(volume).sum();
+    let before: f64 = original
+        .physical
+        .blocks
+        .iter()
+        .flat_map(|b| &b.bodies)
+        .map(volume)
+        .sum();
     r.opening_volumes = vec![opening("DOOR", 160.0, 320.0)];
     let rendered = materialize(&r, &[node.clone()], &profile()).unwrap();
-    let after: f64 = rendered.physical.blocks.iter().flat_map(|b| &b.bodies).map(volume).sum();
+    let after: f64 = rendered
+        .physical
+        .blocks
+        .iter()
+        .flat_map(|b| &b.bodies)
+        .map(volume)
+        .sum();
     assert!(after < before - 1.0);
-    assert!(rendered.physical.blocks.iter().flat_map(|b| &b.bodies).all(|m| {
-        let min = m
-            .vertices
-            .iter()
-            .map(|p| p[0])
-            .fold(f64::INFINITY, f64::min);
-        let max = m
-            .vertices
-            .iter()
-            .map(|p| p[0])
-            .fold(f64::NEG_INFINITY, f64::max);
-        max <= 160.000001 || min >= 319.999999
-    }));
+    assert!(rendered
+        .physical
+        .blocks
+        .iter()
+        .flat_map(|b| &b.bodies)
+        .all(|m| {
+            let min = m
+                .vertices
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::INFINITY, f64::min);
+            let max = m
+                .vertices
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max);
+            max <= 160.000001 || min >= 319.999999
+        }));
     r.opening_volumes = vec![opening("WINDOW", -1000.0, 1000.0)];
     let mut glued = node.clone();
     glued.components = vec![node.clone()];
@@ -247,7 +318,13 @@ fn nominal_beam_contact_keeps_natural_end_origin_without_beam_extension() {
     r.beams = request(640.0, json!([{"guid":"beam","startXmm":-640,"startYmm":0,"startZmm":0,
         "endXmm":0,"endYmm":0,"endZmm":0,"geometry":{"widthMm":193,"heightMm":63,"heightDirectionZ":1}}])).beams;
     let rendered = materialize(&r, &[block], &profile()).unwrap();
-    let actual: f64 = rendered.physical.blocks.iter().flat_map(|b| &b.bodies).map(volume).sum();
+    let actual: f64 = rendered
+        .physical
+        .blocks
+        .iter()
+        .flat_map(|b| &b.bodies)
+        .map(volume)
+        .sum();
     assert!((actual - 630.0 * 193.0 * 63.0).abs() < 1e-4);
     assert_eq!(rendered.exchange_blocks[0]["natural_end_left"], true);
     assert_eq!(r.beams[0].end_xmm, 0.0);
@@ -256,47 +333,82 @@ fn nominal_beam_contact_keeps_natural_end_origin_without_beam_extension() {
 #[test]
 fn sloped_window_shortens_full_height_blocks_in_both_axis_directions() {
     for (ux, uy) in [(1.0, 0.0), (0.0, 1.0)] {
-    for descending in [false, true] {
-    for reversed in [false, true] {
-        let mut r = request(640.0, json!([]));
-        let mut o = opening("WINDOW", 0.0, 640.0);
-        o.start_bottom_zmm = -63.0;
-        o.end_bottom_zmm = -63.0;
-        o.start_top_zmm = -31.5;
-        o.end_top_zmm = 31.5;
-        if descending { std::mem::swap(&mut o.start_top_zmm, &mut o.end_top_zmm); }
-        if reversed {
-            std::mem::swap(&mut o.start_xmm, &mut o.end_xmm);
-            std::mem::swap(&mut o.start_top_zmm, &mut o.end_top_zmm);
-        }
-        r.opening_volumes = vec![o];
-        for v in r.wall_volumes.iter_mut().chain(&mut r.opening_volumes) {
-            v.start_ymm = v.start_xmm * uy; v.start_xmm *= ux;
-            v.end_ymm = v.end_xmm * uy; v.end_xmm *= ux;
-        }
-        let candidate = fb_layout::inspect_request(&r, &profile());
-        assert!(!candidate.blocks.is_empty(), "{:?}", candidate.diagnostics);
-        assert_eq!(candidate.blocks.len(), 1);
-        assert_eq!(candidate.blocks[0].length_centimm, 32_000);
-        assert!(candidate.blocks[0].cuts.iter().all(|cut| !cut.starts_with("opening_slope:")));
-        let rendered = render_final_parts(&r, &candidate.blocks, &profile()).unwrap();
-        assert!(!rendered.physical.blocks.is_empty());
-        assert!(rendered.physical.blocks.iter().all(|b| !b.is_dobor));
-        assert!(rendered.exchange_blocks.iter().all(|b| b["cuts"].as_array().unwrap().iter()
-            .all(|cut| cut["kind"] != "convex_cut")));
-        let actual: f64 = rendered.physical.blocks.iter().flat_map(|b| &b.bodies).map(volume).sum();
-        // Both 320 mm grid ends are factory ends with spikes removed by 5 mm.
-        assert!((actual - 310.0 * 193.0 * 63.0).abs() < 0.1, "volume={actual}");
-        for mesh in rendered.physical.blocks.iter().flat_map(|b| &b.bodies) {
-            assert!(mesh.vertices.iter().all(|v| {
-                let x = v[0]*ux + v[1]*uy;
-                let retained = if descending { x >= 320.0 - 0.001 } else { x <= 320.0 + 0.001 };
-                retained && (v[2].abs() < 0.001 || (v[2]-63.0).abs() < 0.001)
-            }));
-            assert_eq!(mesh.vertices.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min), 0.0);
-            assert_eq!(mesh.vertices.iter().map(|v| v[2]).fold(f64::NEG_INFINITY, f64::max), 63.0);
+        for descending in [false, true] {
+            for reversed in [false, true] {
+                let mut r = request(640.0, json!([]));
+                let mut o = opening("WINDOW", 0.0, 640.0);
+                o.start_bottom_zmm = -63.0;
+                o.end_bottom_zmm = -63.0;
+                o.start_top_zmm = -31.5;
+                o.end_top_zmm = 31.5;
+                if descending {
+                    std::mem::swap(&mut o.start_top_zmm, &mut o.end_top_zmm);
+                }
+                if reversed {
+                    std::mem::swap(&mut o.start_xmm, &mut o.end_xmm);
+                    std::mem::swap(&mut o.start_top_zmm, &mut o.end_top_zmm);
+                }
+                r.opening_volumes = vec![o];
+                for v in r.wall_volumes.iter_mut().chain(&mut r.opening_volumes) {
+                    v.start_ymm = v.start_xmm * uy;
+                    v.start_xmm *= ux;
+                    v.end_ymm = v.end_xmm * uy;
+                    v.end_xmm *= ux;
+                }
+                let candidate = fb_layout::inspect_request(&r, &profile());
+                assert!(!candidate.blocks.is_empty(), "{:?}", candidate.diagnostics);
+                assert_eq!(candidate.blocks.len(), 1);
+                assert_eq!(candidate.blocks[0].length_centimm, 32_000);
+                assert!(candidate.blocks[0]
+                    .cuts
+                    .iter()
+                    .all(|cut| !cut.starts_with("opening_slope:")));
+                let rendered = render_final_parts(&r, &candidate.blocks, &profile()).unwrap();
+                assert!(!rendered.physical.blocks.is_empty());
+                assert!(rendered.physical.blocks.iter().all(|b| !b.is_dobor));
+                assert!(rendered.exchange_blocks.iter().all(|b| b["cuts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|cut| cut["kind"] != "convex_cut")));
+                let actual: f64 = rendered
+                    .physical
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.bodies)
+                    .map(volume)
+                    .sum();
+                // Both 320 mm grid ends are factory ends with spikes removed by 5 mm.
+                assert!(
+                    (actual - 310.0 * 193.0 * 63.0).abs() < 0.1,
+                    "volume={actual}"
+                );
+                for mesh in rendered.physical.blocks.iter().flat_map(|b| &b.bodies) {
+                    assert!(mesh.vertices.iter().all(|v| {
+                        let x = v[0] * ux + v[1] * uy;
+                        let retained = if descending {
+                            x >= 320.0 - 0.001
+                        } else {
+                            x <= 320.0 + 0.001
+                        };
+                        retained && (v[2].abs() < 0.001 || (v[2] - 63.0).abs() < 0.001)
+                    }));
+                    assert_eq!(
+                        mesh.vertices
+                            .iter()
+                            .map(|v| v[2])
+                            .fold(f64::INFINITY, f64::min),
+                        0.0
+                    );
+                    assert_eq!(
+                        mesh.vertices
+                            .iter()
+                            .map(|v| v[2])
+                            .fold(f64::NEG_INFINITY, f64::max),
+                        63.0
+                    );
+                }
+            }
         }
     }
-}
-}
 }

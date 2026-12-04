@@ -2,7 +2,8 @@
 //! A successful plan is a checked candidate for a future SUP adapter, not a SUP export.
 
 use crate::domain::Point;
-use crate::layout::{Block, Layout, Profile};
+use crate::layout_model::{Block, Layout, Profile};
+use crate::machining::{CutLocation, NodeCut, NodeCutError};
 use crate::product_catalog::{ProductCatalog, ProductEntry, ProductFamily};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -260,51 +261,41 @@ fn checked_geometry(
 
 fn parse_node_cuts(block: &Block) -> Result<Vec<ProductionCut>, ProductionError> {
     let runs: BTreeSet<&str> = block.arms.iter().map(|arm| arm.edge_id.as_str()).collect();
+    let unsupported = |message| {
+        error(
+            Some(block),
+            ProductionErrorKind::UnsupportedCompoundCut,
+            message,
+        )
+    };
     let mut result = Vec::new();
     for raw in &block.cuts {
-        let fields: Vec<_> = raw.splitn(4, ':').collect();
-        if fields.len() != 4 || node_name(fields[0]).is_none() {
-            return Err(error(
-                Some(block),
-                ProductionErrorKind::UnsupportedCompoundCut,
-                "Непроверенный формат запила узла",
-            ));
+        let cut = NodeCut::parse(raw).map_err(|error| match error {
+            NodeCutError::NotNode => unsupported("Непроверенный формат запила узла"),
+            _ => unsupported("Запил не связан с покрытым плечом"),
+        })?;
+        let Some(sources) = cut.sources.filter(|_| node_name(cut.key).is_some()) else {
+            return Err(unsupported("Непроверенный формат запила узла"));
+        };
+        let CutLocation::Slot(x @ 1..=3) = cut.location else {
+            return Err(unsupported("Запил не связан с покрытым плечом"));
+        };
+        if sources.split(',').any(|id| !runs.contains(id)) {
+            return Err(unsupported("Запил не связан с покрытым плечом"));
         }
-        let x = fields[1]
-            .strip_prefix('x')
-            .and_then(|value| value.parse::<u8>().ok());
-        let y = fields[2]
-            .strip_prefix('y')
-            .and_then(|value| value.parse::<u8>().ok());
-        let source_run_ids: Vec<_> = fields[3].split(',').map(str::to_owned).collect();
-        if !matches!(x, Some(1..=3))
-            || !matches!(y, Some(1..=3))
-            || source_run_ids.is_empty()
-            || source_run_ids.iter().any(|id| !runs.contains(id.as_str()))
-        {
-            return Err(error(
-                Some(block),
-                ProductionErrorKind::UnsupportedCompoundCut,
-                "Запил не связан с покрытым плечом",
-            ));
-        }
-        if fields[0] != block.product_key.as_deref().unwrap_or("")
-            && !(block.product_key.as_deref() == Some("Type7_1") && fields[0] == "Type6")
+        if cut.key != block.product_key.as_deref().unwrap_or("")
+            && !(block.product_key.as_deref() == Some("Type7_1") && cut.key == "Type6")
             && !(block.kind == "node_T"
                 && block.product_key.as_deref() == Some("Type5")
-                && fields[0] == "Type5_1")
+                && cut.key == "Type5_1")
         {
-            return Err(error(
-                Some(block),
-                ProductionErrorKind::UnsupportedCompoundCut,
-                "Тип запила не соответствует изделию",
-            ));
+            return Err(unsupported("Тип запила не соответствует изделию"));
         }
         result.push(ProductionCut {
-            product_key: fields[0].to_owned(),
-            x: x.unwrap(),
-            y: y.unwrap(),
-            source_run_ids,
+            product_key: cut.key.to_owned(),
+            x: x as u8,
+            y: cut.legacy_face(),
+            source_run_ids: sources.split(',').map(str::to_owned).collect(),
         });
     }
     if result.is_empty() {
@@ -655,7 +646,7 @@ mod tests {
             catalog_nominal_centimm: Some(64_000),
             components: Vec::new(),
             rectangular_cuts: Vec::new(),
-            arms: vec![crate::layout::BlockArm {
+            arms: vec![crate::layout_model::BlockArm {
                 wall_id: "wall-1".into(),
                 edge_id: "run-1".into(),
                 start: origin,
@@ -860,7 +851,12 @@ mod tests {
         assert!(kinds(&errors).contains(&ProductionErrorKind::MissingInsuDecision));
         opts.insu_by_block.insert("node-1".into(), false);
         let mut altered = node();
-        altered.ends = crate::end_state::EndStates::from_flags(altered.hide_spikes_left(), true, altered.natural_end_left(), altered.natural_end_right());
+        altered.ends = crate::end_state::EndStates::from_flags(
+            altered.hide_spikes_left(),
+            true,
+            altered.natural_end_left(),
+            altered.natural_end_right(),
+        );
         let errors = ValidatedProductionPlan::try_from_layout_with_options(
             &Layout {
                 blocks: vec![altered],

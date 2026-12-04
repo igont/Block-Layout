@@ -77,10 +77,7 @@ fn neutral_input_preserves_source_and_normalizes_working_geometry() {
     let source = parse_request(&input).unwrap();
     assert_eq!(source.model.wall_volumes[0].volume.end_xy_mm[0], 440.001);
     assert_eq!(
-        source.to_layout_request()
-            .unwrap()
-            .wall_volumes[0]
-            .end_xmm,
+        source.to_layout_request().unwrap().wall_volumes[0].end_xmm,
         440.0
     );
 }
@@ -313,4 +310,21 @@ fn fixture_adapter_roundtrip_keeps_internal_geometry_and_uses_profile_references
         from_layout_request(&internal, &profile).unwrap_err().code,
         "UNSUPPORTED_OPENING_PURPOSE"
     );
+}
+
+#[test]
+fn sloped_axis_is_outside_the_working_model_even_with_an_unusable_frame() {
+    let mut value: Value = serde_json::from_str(BEAM_REQUEST).unwrap();
+    value["model"]["openings"] = json!([]);
+    let mut slope = value["model"]["beams"][0].clone();
+    slope["id"] = json!("sloped");
+    slope["end_mm"][2] = json!(slope["start_mm"][2].as_f64().unwrap() + 100.);
+    // The original upright height vector is not orthogonal to this slope.
+    value["model"]["beams"].as_array_mut().unwrap().push(slope);
+    let source = parse_request(&value.to_string()).unwrap();
+    assert_eq!(source.model.beams.len(), 2);
+    let working = source.to_layout_request().unwrap();
+    assert_eq!(working.beams.len(), 1);
+    assert_eq!(working.beams[0].guid, source.model.beams[0].id);
+    assert_eq!(working.snapshot_hash, source.snapshot_hash);
 }

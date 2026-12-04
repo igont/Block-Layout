@@ -55,15 +55,12 @@ class LamellaSchemaTest(unittest.TestCase):
         array_validator.validate([])
         array_validator.validate([self.lamella])
 
-    def test_exact_clipped_solid_uses_world_vertices_and_indexed_faces(self):
+    def test_lamella_is_a_rectangular_body_without_a_mesh(self):
         solid = {"vertices": [[0, 81.5, 0], [640, 81.5, 0], [0, 81.5, 63],
                               [0, 96.5, 0], [640, 96.5, 0], [0, 96.5, 63]],
                  "faces": [[0, 2, 1], [3, 4, 5], [0, 1, 4, 3], [1, 2, 5, 4], [2, 0, 3, 5]]}
-        self.validator.validate({**self.lamella, "solid": solid})
-        for invalid in [{"vertices": [], "faces": []},
-                        {**solid, "faces": [[0, 0, 1]]},
-                        {**solid, "vertices_mm": solid["vertices"]}]:
-            self.assertFalse(self.validator.is_valid({**self.lamella, "solid": invalid}))
+        self.validator.validate(self.lamella)
+        self.assertFalse(self.validator.is_valid({**self.lamella, "solid": solid}))
 
     def test_lamella_owned_recess_names_saved_blocks_without_replacement_records(self):
         self.validator.validate({**self.lamella, "recess_block_ids": ["saved-half"]})
@@ -99,14 +96,19 @@ class SavedLamellaRequestSchemaTest(unittest.TestCase):
         empty["model"]["saved_blocks"] = []
         self.assertFalse(self.validator.is_valid(empty))
 
-    def test_requires_actual_saved_material_not_only_nominal_box(self):
-        for field in ["placement", "length_mm", "course_index", "wall_ids", "solids"]:
+    def test_requires_saved_grid_geometry(self):
+        for field in ["id", "placement", "length_mm", "width_mm", "height_mm", "course_index", "wall_ids"]:
             invalid = copy.deepcopy(self.request)
             del invalid["model"]["saved_blocks"][0][field]
             self.assertFalse(self.validator.is_valid(invalid), field)
-        invalid = copy.deepcopy(self.request)
-        invalid["model"]["saved_blocks"][0]["solids"] = []
-        self.assertFalse(self.validator.is_valid(invalid))
+
+    def test_legacy_saved_material_is_optional(self):
+        self.validator.validate(self.request)
+        request = copy.deepcopy(self.request)
+        request["model"]["saved_blocks"][0]["solids"] = []
+        self.validator.validate(request)
+        del request["model"]["saved_blocks"][0]["solids"]
+        self.validator.validate(request)
 
     def test_saved_joint_endpoints_are_paired(self):
         invalid = copy.deepcopy(self.request)

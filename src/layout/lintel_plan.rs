@@ -127,7 +127,11 @@ impl<'a> Search<'a> {
             let claims = || row.openings.iter().copied().zip(row.layers.iter().copied());
             if !claims().any(|claim| claimed.contains(&claim)) {
                 for offset in 0..2 {
-                    if row.openings.iter().any(|opening| offsets[*opening].is_some_and(|fixed| fixed != offset)) {
+                    if row
+                        .openings
+                        .iter()
+                        .any(|opening| offsets[*opening].is_some_and(|fixed| fixed != offset))
+                    {
                         continue;
                     }
                     if let Some(variant) = row.variants[offset]
@@ -136,7 +140,9 @@ impl<'a> Search<'a> {
                     {
                         for (index, claim) in claims().enumerate() {
                             let share = variant.cost.share(index, row.openings.len());
-                            cheapest.entry(claim).and_modify(|cost| *cost = (*cost).min(share))
+                            cheapest
+                                .entry(claim)
+                                .and_modify(|cost| *cost = (*cost).min(share))
                                 .or_insert(share);
                         }
                         preference = preference.max(if offset == 0 { 2 } else { 1 });
@@ -194,7 +200,11 @@ impl<'a> Search<'a> {
         let mut variants = [0, 1];
         variants.sort_by_key(|&offset| row.variants[offset].as_ref().map(|variant| variant.cost));
         for offset in variants {
-            if row.openings.iter().any(|opening| offsets[*opening].is_some_and(|fixed| fixed != offset)) {
+            if row
+                .openings
+                .iter()
+                .any(|opening| offsets[*opening].is_some_and(|fixed| fixed != offset))
+            {
                 continue;
             }
             let Some(variant) = &row.variants[offset] else {
@@ -208,8 +218,14 @@ impl<'a> Search<'a> {
             if row_claims.iter().any(|claim| claimed.contains(claim)) {
                 continue;
             }
-            let previous: Vec<_> = row.openings.iter().map(|opening| offsets[*opening]).collect();
-            for &opening in &row.openings { offsets[opening] = Some(offset); }
+            let previous: Vec<_> = row
+                .openings
+                .iter()
+                .map(|opening| offsets[*opening])
+                .collect();
+            for &opening in &row.openings {
+                offsets[opening] = Some(offset);
+            }
             used.extend(variant.removed.iter().cloned());
             claimed.extend(row_claims.iter().copied());
             choices.push(Some(offset));
@@ -228,7 +244,9 @@ impl<'a> Search<'a> {
             for claim in &row_claims {
                 claimed.remove(claim);
             }
-            for (&opening, previous) in row.openings.iter().zip(previous) { offsets[opening] = previous; }
+            for (&opening, previous) in row.openings.iter().zip(previous) {
+                offsets[opening] = previous;
+            }
         }
         choices.push(None);
         self.visit(position + 1, offsets, used, claimed, choices, cost);
@@ -247,30 +265,38 @@ fn root(parents: &mut [usize], mut index: usize) -> usize {
 fn independent_choices(rows: &[Row], indices: &[usize]) -> Option<Vec<Option<usize>>> {
     let first = &rows[indices[0]];
     let mut layers = BTreeSet::new();
-    if first.openings.len() != 1 || indices.iter().any(|&index| {
-        let row = &rows[index];
-        row.openings != first.openings || !layers.insert(row.layer)
-    }) {
+    if first.openings.len() != 1
+        || indices.iter().any(|&index| {
+            let row = &rows[index];
+            row.openings != first.openings || !layers.insert(row.layer)
+        })
+    {
         return None;
     }
 
     // One opening, with each layer on its own course within a phase. There
     // are only two whole-set choices and every available layer can be kept.
-    (0..2).map(|offset| {
-        let mut total = 0;
-        let mut cost = Cost::default();
-        let mut lower = vec![false; layers.last().unwrap() + 1];
-        let choices = indices.iter().map(|&index| {
-            let row = &rows[index];
-            row.variants[offset].as_ref().map(|variant| {
-                total += 1;
-                cost = cost.plus(variant.cost);
-                lower[row.layer] = true;
-                offset
-            })
-        }).collect();
-        ((total, Reverse(cost), lower, Reverse(offset)), choices)
-    }).max_by(|(a, _), (b, _)| a.cmp(b)).map(|(_, choices)| choices)
+    (0..2)
+        .map(|offset| {
+            let mut total = 0;
+            let mut cost = Cost::default();
+            let mut lower = vec![false; layers.last().unwrap() + 1];
+            let choices = indices
+                .iter()
+                .map(|&index| {
+                    let row = &rows[index];
+                    row.variants[offset].as_ref().map(|variant| {
+                        total += 1;
+                        cost = cost.plus(variant.cost);
+                        lower[row.layer] = true;
+                        offset
+                    })
+                })
+                .collect();
+            ((total, Reverse(cost), lower, Reverse(offset)), choices)
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, choices)| choices)
 }
 
 pub(super) fn merge(
@@ -370,7 +396,10 @@ pub(super) fn merge(
     }
     let mut stock_by_course = BTreeMap::<_, Vec<_>>::new();
     for block in blocks.iter() {
-        stock_by_course.entry(block.course_index).or_default().push(block);
+        stock_by_course
+            .entry(block.course_index)
+            .or_default()
+            .push(block);
     }
     let mut subset = requested.clone();
     let mut rows = Vec::new();
@@ -394,7 +423,8 @@ pub(super) fn merge(
             }
             // The trial reads the target course and checks the base course
             // for an existing lintel. Stock elsewhere cannot affect it.
-            let stock = stock_by_course.range(course..=course + offset as i64)
+            let stock = stock_by_course
+                .range(course..=course + offset as i64)
                 .flat_map(|(_, blocks)| blocks.iter().copied());
             let mut remaining: BTreeSet<_> = stock.clone().map(|part| part.id.as_str()).collect();
             let mut trial: Vec<_> = stock.cloned().collect();
@@ -418,7 +448,11 @@ pub(super) fn merge(
                 .collect();
             let removed = remaining.into_iter().map(str::to_owned).collect();
             let cost = Cost::for_bridges(&bridges);
-            Some(Variant { removed, bridges, cost })
+            Some(Variant {
+                removed,
+                bridges,
+                cost,
+            })
         });
         rows.push(Row {
             candidates,
@@ -457,7 +491,11 @@ pub(super) fn merge(
         }
     }
     let mut local: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (index, _) in rows.iter().enumerate().filter(|(_, row)| row.variants.iter().any(Option::is_some)) {
+    for (index, _) in rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.variants.iter().any(Option::is_some))
+    {
         local
             .entry(root(&mut components, index))
             .or_default()
@@ -478,7 +516,9 @@ pub(super) fn merge(
     let mut bridges = Vec::new();
     for (row, choice) in rows.iter().zip(&choices) {
         if let Some(offset) = choice {
-            for &opening in &row.openings { offsets[opening] = *offset; }
+            for &opening in &row.openings {
+                offsets[opening] = *offset;
+            }
             let variant = row.variants[*offset].as_ref().unwrap();
             removed.extend(variant.removed.iter().cloned());
             bridges.extend(variant.bridges.iter().cloned());
@@ -494,12 +534,19 @@ pub(super) fn merge(
     for (row, choice) in rows.iter().zip(&choices) {
         if choice.is_none() && row.layers.iter().any(|layer| *layer > 0) {
             for (candidate, layer) in row.candidates.iter().zip(&row.layers) {
-                if *layer == 0 || completed.contains(&(candidate.course_index, candidate.opening_id.clone())) {
+                if *layer == 0
+                    || completed.contains(&(candidate.course_index, candidate.opening_id.clone()))
+                {
                     continue;
                 }
                 subset.lintel_candidates = vec![candidate.clone()];
-                preserve_upper_lintel_rows(blocks, topology, &subset, profile,
-                    offsets[opening_index[&candidate.opening_id]] as i64);
+                preserve_upper_lintel_rows(
+                    blocks,
+                    topology,
+                    &subset,
+                    profile,
+                    offsets[opening_index[&candidate.opening_id]] as i64,
+                );
             }
         }
     }
@@ -531,13 +578,20 @@ mod tests {
         // Opening indices represent the spatial order established by merge.
         let mut indices: Vec<_> = (0..rows.len()).collect();
         indices.sort_by_key(|i| (rows[*i].openings[0], rows[*i].layer));
-        let count = rows.iter().flat_map(|r| r.openings.iter().copied()).max().unwrap() + 1;
+        let count = rows
+            .iter()
+            .flat_map(|r| r.openings.iter().copied())
+            .max()
+            .unwrap()
+            + 1;
         let (score, choices) = Search::solve(rows, &indices, count).unwrap();
         let mut selected = BTreeMap::new();
         for (index, choice) in indices.iter().zip(choices) {
             for (&opening, &layer) in rows[*index].openings.iter().zip(&rows[*index].layers) {
                 let selected = selected.entry((opening, layer)).or_insert(None);
-                if choice.is_some() { *selected = choice; }
+                if choice.is_some() {
+                    *selected = choice;
+                }
             }
         }
         (score, selected)
@@ -569,20 +623,44 @@ mod tests {
             row(0, 0, 0, [Some(&["shared"]), Some(&["a-shifted"])]),
             row(1, 1, 0, [Some(&["shared"]), Some(&["b-shifted"])]),
         ];
-        for (row, costs) in rows.iter_mut().zip([[(0, 100_000), (1, 95_000)], [(0, 100_000), (0, 140_000)]]) {
+        for (row, costs) in rows
+            .iter_mut()
+            .zip([[(0, 100_000), (1, 95_000)], [(0, 100_000), (0, 140_000)]])
+        {
             for (variant, (cuts, length_centimm)) in row.variants.iter_mut().zip(costs) {
-                variant.as_mut().unwrap().cost = Cost { cuts, length_centimm };
+                variant.as_mut().unwrap().cost = Cost {
+                    cuts,
+                    length_centimm,
+                };
             }
         }
         let (score, selected) = solve(&rows);
         assert_eq!(score.total, 2);
-        assert_eq!(score.cost.0, Cost { cuts: 0, length_centimm: 240_000 });
-        assert_eq!(selected, BTreeMap::from([((0, 0), Some(0)), ((1, 0), Some(1))]));
+        assert_eq!(
+            score.cost.0,
+            Cost {
+                cuts: 0,
+                length_centimm: 240_000
+            }
+        );
+        assert_eq!(
+            selected,
+            BTreeMap::from([((0, 0), Some(0)), ((1, 0), Some(1))])
+        );
 
         rows[0].variants[1].as_mut().unwrap().cost.cuts = 0;
         let (score, selected) = solve(&rows);
-        assert_eq!(score.cost.0, Cost { cuts: 0, length_centimm: 195_000 });
-        assert_eq!(selected, BTreeMap::from([((0, 0), Some(1)), ((1, 0), Some(0))]));
+        assert_eq!(
+            score.cost.0,
+            Cost {
+                cuts: 0,
+                length_centimm: 195_000
+            }
+        );
+        assert_eq!(
+            selected,
+            BTreeMap::from([((0, 0), Some(1)), ((1, 0), Some(0))])
+        );
     }
 
     #[test]
@@ -590,15 +668,33 @@ mod tests {
         let mut combined = row(0, 0, 0, [None, Some(&["a", "pier", "b"])]);
         combined.openings = vec![0, 1];
         combined.layers = vec![0, 0];
-        combined.variants[1].as_mut().unwrap().cost = Cost { cuts: 1, length_centimm: 185_001 };
+        combined.variants[1].as_mut().unwrap().cost = Cost {
+            cuts: 1,
+            length_centimm: 185_001,
+        };
         let mut left = row(0, 0, 0, [Some(&["left"]), None]);
-        left.variants[0].as_mut().unwrap().cost = Cost { cuts: 1, length_centimm: 100_000 };
+        left.variants[0].as_mut().unwrap().cost = Cost {
+            cuts: 1,
+            length_centimm: 100_000,
+        };
         let mut right = row(1, 1, 0, [Some(&["right"]), None]);
-        right.variants[0].as_mut().unwrap().cost = Cost { cuts: 0, length_centimm: 100_000 };
+        right.variants[0].as_mut().unwrap().cost = Cost {
+            cuts: 0,
+            length_centimm: 100_000,
+        };
         let (score, selected) = solve(&[left, right, combined]);
         assert_eq!(score.total, 2);
-        assert_eq!(score.cost.0, Cost { cuts: 1, length_centimm: 185_001 });
-        assert_eq!(selected, BTreeMap::from([((0, 0), Some(1)), ((1, 0), Some(1))]));
+        assert_eq!(
+            score.cost.0,
+            Cost {
+                cuts: 1,
+                length_centimm: 185_001
+            }
+        );
+        assert_eq!(
+            selected,
+            BTreeMap::from([((0, 0), Some(1)), ((1, 0), Some(1))])
+        );
     }
 
     #[test]
@@ -651,11 +747,16 @@ mod tests {
 
     #[test]
     fn neighbouring_openings_can_use_independent_whole_set_phases() {
-        let mut grouped = row(0, 0, 0,
-            [Some(&["combined-original"]), Some(&["combined-shifted"])]);
+        let mut grouped = row(
+            0,
+            0,
+            0,
+            [Some(&["combined-original"]), Some(&["combined-shifted"])],
+        );
         grouped.openings = vec![0, 1];
         grouped.layers = vec![0, 0];
-        let rows = vec![grouped,
+        let rows = vec![
+            grouped,
             row(0, 0, 0, [Some(&["own-lower"]), None]),
             row(0, 0, 1, [Some(&["own-upper"]), None]),
             row(1, 1, 0, [None, Some(&["neighbour-lower"])]),
@@ -663,10 +764,15 @@ mod tests {
         ];
         let (score, selected) = solve(&rows);
         assert_eq!(score.total, 4);
-        assert_eq!(selected, BTreeMap::from([
-            ((0, 0), Some(0)), ((0, 1), Some(0)),
-            ((1, 0), Some(1)), ((1, 1), Some(1)),
-        ]));
+        assert_eq!(
+            selected,
+            BTreeMap::from([
+                ((0, 0), Some(0)),
+                ((0, 1), Some(0)),
+                ((1, 0), Some(1)),
+                ((1, 1), Some(1)),
+            ])
+        );
     }
 
     #[test]
@@ -674,7 +780,8 @@ mod tests {
         let mut grouped = row(0, 0, 0, [None, None]);
         grouped.openings = vec![0, 1];
         grouped.layers = vec![0, 0];
-        let rows = vec![grouped,
+        let rows = vec![
+            grouped,
             row(0, 0, 0, [Some(&["valid-neighbour"]), None]),
             row(1, 1, 0, [None, None]),
         ];

@@ -1,6 +1,6 @@
 //! A cut belongs to the physical end. Later planning reads it without recreating it.
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
@@ -14,10 +14,15 @@ pub enum CutSource {
 
 impl CutSource {
     pub fn from_obstacle(source: &str) -> Self {
-        if let Some(id) = source.strip_prefix("opening:") { Self::Opening(id.into()) }
-        else if let Some(id) = source.strip_prefix("beam:") { Self::Beam(id.into()) }
-        else if let Some(id) = source.strip_prefix("wall:") { Self::Wall(id.into()) }
-        else { Self::Stock }
+        if let Some(id) = source.strip_prefix("opening:") {
+            Self::Opening(id.into())
+        } else if let Some(id) = source.strip_prefix("beam:") {
+            Self::Beam(id.into())
+        } else if let Some(id) = source.strip_prefix("wall:") {
+            Self::Wall(id.into())
+        } else {
+            Self::Stock
+        }
     }
     pub fn obstacle_id(&self) -> Option<String> {
         match self {
@@ -45,20 +50,32 @@ pub enum EndState {
 }
 
 impl EndState {
-    pub fn natural(&self) -> bool { !matches!(self, Self::SawCut(_)) }
-    pub fn cut(&self) -> bool { !matches!(self, Self::FactoryUncut) }
+    pub fn natural(&self) -> bool {
+        !matches!(self, Self::SawCut(_))
+    }
+    pub fn cut(&self) -> bool {
+        !matches!(self, Self::FactoryUncut)
+    }
     pub fn face(&self) -> Option<&CutFace> {
-        match self { Self::FactoryUncut => None, Self::FactoryCut(c) | Self::SawCut(c) => Some(c) }
+        match self {
+            Self::FactoryUncut => None,
+            Self::FactoryCut(c) | Self::SawCut(c) => Some(c),
+        }
     }
     fn shifted(&self, offset: i64) -> Self {
         let mut end = self.clone();
-        if let Self::FactoryCut(c) | Self::SawCut(c) = &mut end { c.plane_centimm -= offset; }
+        if let Self::FactoryCut(c) | Self::SawCut(c) = &mut end {
+            c.plane_centimm -= offset;
+        }
         end
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EndStates { left: EndState, right: EndState }
+pub struct EndStates {
+    left: EndState,
+    right: EndState,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CutPlaneMismatch {
@@ -66,66 +83,159 @@ pub struct CutPlaneMismatch {
     pub requested_centimm: i64,
 }
 
-impl Default for EndStates { fn default() -> Self { Self::factory() } }
+impl Default for EndStates {
+    fn default() -> Self {
+        Self::factory()
+    }
+}
 
 impl EndStates {
-    pub fn factory() -> Self { Self { left: EndState::FactoryUncut, right: EndState::FactoryUncut } }
-    pub fn left(&self) -> &EndState { &self.left }
-    pub fn right(&self) -> &EndState { &self.right }
+    pub fn factory() -> Self {
+        Self {
+            left: EndState::FactoryUncut,
+            right: EndState::FactoryUncut,
+        }
+    }
+    pub fn left(&self) -> &EndState {
+        &self.left
+    }
+    pub fn right(&self) -> &EndState {
+        &self.right
+    }
     pub fn factory_cuts(left: bool, right: bool, length: i64, sources: &[String]) -> Self {
         let mut ends = Self::factory();
-        let cut_sources: Vec<_> = sources.iter().filter(|s| s.starts_with("opening:") || s.starts_with("beam:"))
-            .map(|s| CutSource::from_obstacle(s)).collect();
-        let fallback = sources.iter().find(|s| s.starts_with("wall:"))
+        let cut_sources: Vec<_> = sources
+            .iter()
+            .filter(|s| s.starts_with("opening:") || s.starts_with("beam:"))
+            .map(|s| CutSource::from_obstacle(s))
+            .collect();
+        let fallback = sources
+            .iter()
+            .find(|s| s.starts_with("wall:"))
             .map_or(CutSource::Stock, |s| CutSource::from_obstacle(s));
         for (is_left, hidden, plane) in [(true, left, 0), (false, right, length)] {
             if hidden {
-                let sources = if cut_sources.is_empty() { vec![fallback.clone()] } else { cut_sources.clone() };
-                let end = EndState::FactoryCut(CutFace { plane_centimm: plane, sources });
-                if is_left { ends.left = end; } else { ends.right = end; }
+                let sources = if cut_sources.is_empty() {
+                    vec![fallback.clone()]
+                } else {
+                    cut_sources.clone()
+                };
+                let end = EndState::FactoryCut(CutFace {
+                    plane_centimm: plane,
+                    sources,
+                });
+                if is_left {
+                    ends.left = end;
+                } else {
+                    ends.right = end;
+                }
             }
         }
         ends
     }
     /// Compatibility input is converted once; booleans are not retained internally.
-    pub fn from_flags(hide_left: bool, hide_right: bool, natural_left: bool, natural_right: bool) -> Self {
+    pub fn from_flags(
+        hide_left: bool,
+        hide_right: bool,
+        natural_left: bool,
+        natural_right: bool,
+    ) -> Self {
         let end = |hidden: bool, natural: bool| {
-            let cut = CutFace { plane_centimm: 0, sources: vec![CutSource::Imported] };
-            if !natural { EndState::SawCut(cut) }
-            else if hidden { EndState::FactoryCut(cut) }
-            else { EndState::FactoryUncut }
+            let cut = CutFace {
+                plane_centimm: 0,
+                sources: vec![CutSource::Imported],
+            };
+            if !natural {
+                EndState::SawCut(cut)
+            } else if hidden {
+                EndState::FactoryCut(cut)
+            } else {
+                EndState::FactoryUncut
+            }
         };
-        Self { left: end(hide_left, natural_left), right: end(hide_right, natural_right) }
+        Self {
+            left: end(hide_left, natural_left),
+            right: end(hide_right, natural_right),
+        }
     }
     pub fn stock(natural_left: bool, natural_right: bool, length: i64) -> Self {
-        let end = |natural: bool, plane: i64| if natural { EndState::FactoryUncut }
-            else { EndState::SawCut(CutFace { plane_centimm: plane, sources: vec![CutSource::Stock] }) };
-        Self { left: end(natural_left, 0), right: end(natural_right, length) }
+        let end = |natural: bool, plane: i64| {
+            if natural {
+                EndState::FactoryUncut
+            } else {
+                EndState::SawCut(CutFace {
+                    plane_centimm: plane,
+                    sources: vec![CutSource::Stock],
+                })
+            }
+        };
+        Self {
+            left: end(natural_left, 0),
+            right: end(natural_right, length),
+        }
     }
     /// Existing cuts cannot be undone. Coincident causes enrich the same face.
-    pub fn record_cut(&mut self, left: bool, plane_centimm: i64, source: CutSource) -> Result<(), CutPlaneMismatch> {
-        let end = if left { &mut self.left } else { &mut self.right };
+    pub fn record_cut(
+        &mut self,
+        left: bool,
+        plane_centimm: i64,
+        source: CutSource,
+    ) -> Result<(), CutPlaneMismatch> {
+        let end = if left {
+            &mut self.left
+        } else {
+            &mut self.right
+        };
         match end {
-            EndState::FactoryUncut => *end = EndState::FactoryCut(CutFace { plane_centimm, sources: vec![source] }),
+            EndState::FactoryUncut => {
+                *end = EndState::FactoryCut(CutFace {
+                    plane_centimm,
+                    sources: vec![source],
+                })
+            }
             EndState::FactoryCut(cut) | EndState::SawCut(cut) => {
                 // Old boolean input has no plane. The first real operation binds it once.
                 if cut.sources == [CutSource::Imported] && source != CutSource::Imported {
                     cut.plane_centimm = plane_centimm;
                     cut.sources.clear();
                 } else if cut.plane_centimm != plane_centimm {
-                    return Err(CutPlaneMismatch { recorded_centimm: cut.plane_centimm, requested_centimm: plane_centimm });
+                    return Err(CutPlaneMismatch {
+                        recorded_centimm: cut.plane_centimm,
+                        requested_centimm: plane_centimm,
+                    });
                 }
-                if !cut.sources.contains(&source) { cut.sources.push(source); }
+                if !cut.sources.contains(&source) {
+                    cut.sources.push(source);
+                }
             }
         }
         Ok(())
     }
-    pub fn slice(&self, from: i64, to: i64, length: i64, left_source: CutSource, right_source: CutSource) -> Self {
+    pub fn slice(
+        &self,
+        from: i64,
+        to: i64,
+        length: i64,
+        left_source: CutSource,
+        right_source: CutSource,
+    ) -> Self {
         Self {
-            left: if from == 0 { self.left.clone() } else {
-                EndState::SawCut(CutFace { plane_centimm: 0, sources: vec![left_source] }) },
-            right: if to == length { self.right.shifted(from) } else {
-                EndState::SawCut(CutFace { plane_centimm: to - from, sources: vec![right_source] }) },
+            left: if from == 0 {
+                self.left.clone()
+            } else {
+                EndState::SawCut(CutFace {
+                    plane_centimm: 0,
+                    sources: vec![left_source],
+                })
+            },
+            right: if to == length {
+                self.right.shifted(from)
+            } else {
+                EndState::SawCut(CutFace {
+                    plane_centimm: to - from,
+                    sources: vec![right_source],
+                })
+            },
         }
     }
     pub fn reversed(&self, length: i64) -> Self {
@@ -136,10 +246,16 @@ impl EndStates {
             }
             end
         };
-        Self { left: reverse(&self.right), right: reverse(&self.left) }
+        Self {
+            left: reverse(&self.right),
+            right: reverse(&self.left),
+        }
     }
     pub fn outer(left: &Self, right: &Self, right_offset: i64) -> Self {
-        Self { left: left.left.clone(), right: right.right.shifted(-right_offset) }
+        Self {
+            left: left.left.clone(),
+            right: right.right.shifted(-right_offset),
+        }
     }
 }
 
@@ -160,19 +276,37 @@ impl<'de> Deserialize<'de> for EndStates {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Input {
-            left_end: Option<EndState>, right_end: Option<EndState>,
-            #[serde(default)] hide_spikes_left: bool, #[serde(default)] hide_spikes_right: bool,
-            #[serde(default = "yes")] natural_end_left: bool,
-            #[serde(default = "yes")] natural_end_right: bool,
+            left_end: Option<EndState>,
+            right_end: Option<EndState>,
+            #[serde(default)]
+            hide_spikes_left: bool,
+            #[serde(default)]
+            hide_spikes_right: bool,
+            #[serde(default = "yes")]
+            natural_end_left: bool,
+            #[serde(default = "yes")]
+            natural_end_right: bool,
         }
-        fn yes() -> bool { true }
+        fn yes() -> bool {
+            true
+        }
         let input = Input::deserialize(deserializer)?;
         if (!input.natural_end_left && !input.hide_spikes_left && input.left_end.is_none())
-            || (!input.natural_end_right && !input.hide_spikes_right && input.right_end.is_none()) {
-            return Err(serde::de::Error::custom("Artificial ends cannot carry spikes"));
+            || (!input.natural_end_right && !input.hide_spikes_right && input.right_end.is_none())
+        {
+            return Err(serde::de::Error::custom(
+                "Artificial ends cannot carry spikes",
+            ));
         }
-        let legacy = Self::from_flags(input.hide_spikes_left, input.hide_spikes_right,
-            input.natural_end_left, input.natural_end_right);
-        Ok(Self { left: input.left_end.unwrap_or(legacy.left), right: input.right_end.unwrap_or(legacy.right) })
+        let legacy = Self::from_flags(
+            input.hide_spikes_left,
+            input.hide_spikes_right,
+            input.natural_end_left,
+            input.natural_end_right,
+        );
+        Ok(Self {
+            left: input.left_end.unwrap_or(legacy.left),
+            right: input.right_end.unwrap_or(legacy.right),
+        })
     }
 }

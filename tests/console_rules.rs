@@ -41,7 +41,10 @@ fn consoles_replace_all_type6_rows_without_vertical_shift_and_preserve_exchange(
         .collect();
     assert_eq!(eligible.len(), 3);
     let result = inspect_request(&restored, &p);
-    assert!(result.diagnostics.iter().all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
     let bridges: Vec<_> = result
         .blocks
         .iter()
@@ -84,15 +87,22 @@ fn maximum_length_uses_the_last_existing_joint_within_the_cap() {
         let r = request(overhang);
         let result = inspect_request(&r, &p);
         let standard = exchange::from_layout_request(&r, &p).unwrap();
-        let coded = code_result::export_blocks(&standard, &r, &p, &result.blocks, &result.diagnostics).unwrap();
+        let coded =
+            code_result::export_blocks(&standard, &r, &p, &result.blocks, &result.diagnostics)
+                .unwrap();
         let parts = coded["blocks"].as_array().unwrap();
         for course in [8, 10, 12] {
-            let bridge = parts.iter().find(|b| b["course_index"] == course && b["product_type"] == "Перемычка").unwrap();
+            let bridge = parts
+                .iter()
+                .find(|b| b["course_index"] == course && b["product_type"] == "Перемычка")
+                .unwrap();
             assert_eq!(bridge["nominal_length_mm"], length);
             assert_eq!(bridge["placement"]["origin_mm"][0], joint);
             assert_eq!(bridge["node_cuts"][0]["position_mm"], 3200.0 - joint);
             assert!(result.blocks.iter().any(|b| b.course_index == course
-                && b.end.x == (joint * 100.0) as i64 && b.end.y == 0 && b.length_centimm == 64_000));
+                && b.end.x == (joint * 100.0) as i64
+                && b.end.y == 0
+                && b.length_centimm == 64_000));
         }
     }
 }
@@ -126,13 +136,24 @@ fn overlong_console_uses_available_whole_blocks_within_product_length() {
     let r = request(1600.0);
     let result = inspect_request(&r, &profile());
     assert!(!result.blocks.is_empty());
-    let bridges: Vec<_> = result.blocks.iter().filter(|b| b.is_bridge
-        && b.source_ids.contains(&"console".to_owned())).collect();
+    let bridges: Vec<_> = result
+        .blocks
+        .iter()
+        .filter(|b| b.is_bridge && b.source_ids.contains(&"console".to_owned()))
+        .collect();
     assert!(!bridges.is_empty());
-    assert_eq!(bridges.iter().map(|b| b.course_index).collect::<std::collections::BTreeSet<_>>(),
-        std::collections::BTreeSet::from([8, 10, 12]));
+    assert_eq!(
+        bridges
+            .iter()
+            .map(|b| b.course_index)
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([8, 10, 12])
+    );
     assert!(bridges.iter().all(|b| b.length_centimm <= 267_500));
-    assert!(result.diagnostics.iter().all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
 }
 
 #[test]
@@ -141,11 +162,22 @@ fn penetration_equal_to_console_length_is_a_valid_target() {
     r.wall_volumes[0].start_xmm = 2560.0;
     let result = inspect_request(&r, &profile());
     assert!(!result.blocks.is_empty());
-    let bridges: Vec<_> = result.blocks.iter().filter(|b| b.is_bridge
-        && b.source_ids.contains(&"console".to_owned())).collect();
-    assert_eq!(bridges.iter().map(|b| b.course_index).collect::<Vec<_>>(), vec![8, 10, 12]);
-    assert!(bridges.iter().all(|b| b.start.x == 256_000 && b.end.x == 384_000));
-    assert!(result.diagnostics.iter().all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
+    let bridges: Vec<_> = result
+        .blocks
+        .iter()
+        .filter(|b| b.is_bridge && b.source_ids.contains(&"console".to_owned()))
+        .collect();
+    assert_eq!(
+        bridges.iter().map(|b| b.course_index).collect::<Vec<_>>(),
+        vec![8, 10, 12]
+    );
+    assert!(bridges
+        .iter()
+        .all(|b| b.start.x == 256_000 && b.end.x == 384_000));
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
 }
 
 #[test]
@@ -153,12 +185,23 @@ fn boundary_limited_penetration_still_produces_short_console_lintels() {
     let mut r = request(796.5);
     r.wall_volumes[0].start_xmm = 2880.;
     let result = inspect_request(&r, &profile());
-    let bridges: Vec<_> = result.blocks.iter().filter(|b| b.is_bridge
-        && b.source_ids.contains(&"console".to_owned())).collect();
-    assert_eq!(bridges.iter().map(|b| b.course_index).collect::<Vec<_>>(), vec![8, 10, 12]);
-    assert!(bridges.iter().all(|b| b.start.x >= 288_000 && b.end.x == 399_650));
+    let bridges: Vec<_> = result
+        .blocks
+        .iter()
+        .filter(|b| b.is_bridge && b.source_ids.contains(&"console".to_owned()))
+        .collect();
+    assert_eq!(
+        bridges.iter().map(|b| b.course_index).collect::<Vec<_>>(),
+        vec![8, 10, 12]
+    );
+    assert!(bridges
+        .iter()
+        .all(|b| b.start.x >= 288_000 && b.end.x == 399_650));
     assert!(bridges.iter().all(|b| 320_000 - b.start.x < 79_650));
-    assert!(result.diagnostics.iter().all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
 }
 
 #[test]
@@ -168,29 +211,53 @@ fn cross_root_with_type6_profiles_is_glued_like_a_t_root_console() {
     let mut baseline = r.clone();
     baseline.wall_volumes[2].opening_type.clear();
     let before = inspect_request(&baseline, &profile());
-    assert!(before.blocks.iter().any(|b| b.product_key.as_deref() == Some("Type7_1")
-        && b.cuts.iter().any(|cut| cut.starts_with("Type6:"))));
+    assert!(before
+        .blocks
+        .iter()
+        .any(|b| b.product_key.as_deref() == Some("Type7_1")
+            && b.cuts.iter().any(|cut| cut.starts_with("Type6:"))));
     let result = inspect_request(&r, &profile());
-    let bridges: Vec<_> = result.blocks.iter().filter(|b| b.is_bridge
-        && b.source_ids.contains(&"console".to_owned())).collect();
-    assert_eq!(bridges.iter().map(|b| b.course_index).collect::<Vec<_>>(), vec![8, 10, 12]);
-    assert!(bridges.iter().all(|b| b.cuts.iter().any(|cut| cut.starts_with("Type6:"))));
-    assert!(result.diagnostics.iter().all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
+    let bridges: Vec<_> = result
+        .blocks
+        .iter()
+        .filter(|b| b.is_bridge && b.source_ids.contains(&"console".to_owned()))
+        .collect();
+    assert_eq!(
+        bridges.iter().map(|b| b.course_index).collect::<Vec<_>>(),
+        vec![8, 10, 12]
+    );
+    assert!(bridges
+        .iter()
+        .all(|b| b.cuts.iter().any(|cut| cut.starts_with("Type6:"))));
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|d| d.code != "CONSOLE_LINTEL_UNPLACED"));
 }
 
 #[test]
 fn beam_limited_lower_console_fragment_is_a_lintel_in_its_original_row() {
     let mut r = request(796.5);
-    r.beams.push(serde_json::from_value(json!({"guid":"console-beam",
+    r.beams.push(
+        serde_json::from_value(json!({"guid":"console-beam",
         "startXmm":3300,"startYmm":-320,"startZmm":252,
         "endXmm":3300,"endYmm":320,"endZmm":252,
         "geometry":{"widthMm":160,"heightMm":63,
-        "heightDirectionX":0,"heightDirectionY":0,"heightDirectionZ":1}})).unwrap());
+        "heightDirectionX":0,"heightDirectionY":0,"heightDirectionZ":1}}))
+        .unwrap(),
+    );
     let result = inspect_request(&r, &profile());
     assert!(!result.blocks.is_empty(), "{:?}", result.diagnostics);
-    let lower: Vec<_> = result.blocks.iter().filter(|b| b.is_bridge && b.course_index == 8
-        && b.source_ids.contains(&"console".to_owned())).collect();
+    let lower: Vec<_> = result
+        .blocks
+        .iter()
+        .filter(|b| {
+            b.is_bridge && b.course_index == 8 && b.source_ids.contains(&"console".to_owned())
+        })
+        .collect();
     assert!(!lower.is_empty(), "{:?}", result.diagnostics);
     assert!(lower.iter().any(|b| b.end.x <= 322_000), "{lower:?}");
-    assert!(lower.iter().all(|b| b.end.x <= 322_000 || b.start.x >= 338_000));
+    assert!(lower
+        .iter()
+        .all(|b| b.end.x <= 322_000 || b.start.x >= 338_000));
 }

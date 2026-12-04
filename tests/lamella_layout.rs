@@ -154,9 +154,14 @@ fn module_extension_into_block_exports_identical_physical_subtraction() {
         "catalog_nominal_centimm":64000,"arms":[]}))
     .unwrap();
     let standard = exchange::from_layout_request(&r, &profile()).unwrap();
-    let blocks_only =
-        fb_layout::code_result::export_blocks(&standard, &r, &profile(), &[block.clone()], &[])
-            .unwrap();
+    let blocks_only = fb_layout::code_result::export_blocks(
+        &standard,
+        &r,
+        &profile(),
+        std::slice::from_ref(&block),
+        &[],
+    )
+    .unwrap();
     assert_eq!(blocks_only["lamellas"], json!([]));
     assert!(!blocks_only["blocks"][0]["trims"]
         .as_array()
@@ -185,9 +190,69 @@ fn module_extension_into_block_exports_identical_physical_subtraction() {
 }
 
 #[test]
+fn physical_recesses_use_each_body_height_and_keep_lamella_order() {
+    let r = request(
+        vec![wall("wall", [0.0, 0.0], [1920.0, 0.0])],
+        vec![beam("beam", [600.0, 0.0], [900.0, 0.0])],
+    );
+    let plan = lamella::calculate(&r, &profile(), &[]).unwrap();
+    let mut lower = plan
+        .lamellas
+        .into_iter()
+        .find(|l| l.course_index == 0 && l.side == "left")
+        .unwrap();
+    lower.id = "arm".into();
+    let mut upper = lower.clone();
+    upper.id = "main".into();
+    upper.placement.center_mm[2] += 63.0;
+    let mut touching = upper.clone();
+    touching.id = "touching".into();
+    touching.placement.center_mm[2] += 63.0;
+
+    let original: Block = serde_json::from_value(json!({
+        "id":"part","wall_id":"wall","edge_id":"run","course_index":0,"z_centimm":0,
+        "start":{"x":0,"y":0},"end":{"x":64000,"y":0},"length_centimm":64000,
+        "kind":"ordinary","catalog_status":"KnownPattern","rotation_deg":0,"is_bridge":false,
+        "hide_spikes_left":false,"hide_spikes_right":false,"cuts":[],"source_ids":["wall:wall"],
+        "arms":[{"wall_id":"wall","edge_id":"run","start":{"x":0,"y":0},
+                 "end":{"x":64000,"y":0},"length_centimm":64000}]
+    }))
+    .unwrap();
+    let mut blocks = [json!({
+        "id":"part","placement":{"origin_mm":[0,0,63],"x_axis":[1,0,0],"y_axis":[0,1,0]},
+        "length_mm":640,"width_mm":193,"height_mm":63,"trims":[]
+    })];
+    lamella::add_recesses(&mut blocks, &[original], &[upper, touching, lower], &r);
+    let ids: Vec<_> = blocks[0]["trims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|trim| trim["lamella_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["main", "arm"]);
+}
+
+#[test]
 fn no_relevant_beams_always_exports_empty_array() {
-    for beams in [vec![], vec![beam("remote", [0.0, 1000.0], [640.0, 1000.0])]] {
+    let mut inclined = beam("inclined", [0.0, 0.0], [300.0, 0.0]);
+    inclined["endZmm"] = json!(400.0);
+    inclined["geometry"]["heightDirectionX"] = json!(-0.8);
+    inclined["geometry"]["heightDirectionZ"] = json!(0.6);
+    let mut post = beam("post", [600.0, 0.0], [600.0, 0.0]);
+    post["endZmm"] = json!(400.0);
+    post["geometry"]["heightDirectionX"] = json!(1.0);
+    post["geometry"]["heightDirectionZ"] = json!(0.0);
+    for beams in [
+        vec![],
+        vec![beam("remote", [0.0, 1000.0], [640.0, 1000.0])],
+        vec![inclined],
+        vec![post],
+    ] {
         let r = request(vec![wall("wall", [0.0, 0.0], [1280.0, 0.0])], beams);
+        assert!(lamella::calculate(&r, &profile(), &[])
+            .unwrap()
+            .lamellas
+            .is_empty());
         let standard = exchange::from_layout_request(&r, &profile()).unwrap();
         assert_eq!(
             export_codes(&standard, &r, &profile(), &[], &[]).unwrap()["lamellas"],

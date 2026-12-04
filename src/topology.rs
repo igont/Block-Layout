@@ -9,8 +9,6 @@ use crate::domain::{
 
 const LIMIT: i64 = 100_000_000;
 const COURSE_STEP: i64 = 6_300;
-const MAX_WALLS: usize = 10_000;
-const MAX_COURSES: i64 = 20_000;
 
 fn scaled(value: f64, name: &str) -> Result<i64, String> {
     if !value.is_finite() || value.abs() > LIMIT as f64 / 100.0 {
@@ -87,9 +85,6 @@ fn normalize_wall(raw: RawWall) -> Result<NormalizedWall, String> {
 }
 
 pub fn normalize_building(raw: RawBuilding) -> Result<NormalizedBuilding, String> {
-    if raw.walls.len() > MAX_WALLS {
-        return Err("слишком много стен".into());
-    }
     let z0 = scaled(raw.z0_mm, "z0")?;
     // Coordinate transforms can leave floating-point noise even at zero.
     // Bound it by a few f64 roundoffs at the scale of the source geometry,
@@ -368,7 +363,8 @@ fn run_root(parent: &mut [usize], index: usize) -> usize {
 
 fn wall_runs(edges: &[CourseEdge], walls_by_id: &BTreeMap<&str, &NormalizedWall>) -> Vec<WallRun> {
     let mut parent: Vec<usize> = (0..edges.len()).collect();
-    let mut incidence: BTreeMap<Point, Vec<(usize, (i128, i128))>> = BTreeMap::new();
+    type EdgeDirection = (usize, (i128, i128));
+    let mut incidence: BTreeMap<Point, Vec<EdgeDirection>> = BTreeMap::new();
     for (index, edge) in edges.iter().enumerate() {
         let dx = (edge.end.x - edge.start.x) as i128;
         let dy = (edge.end.y - edge.start.y) as i128;
@@ -489,17 +485,22 @@ fn trim_abutting_stems(
     beam_ends: &BTreeMap<(Point, u16), Vec<(i64, i64)>>,
     course_z: i64,
 ) {
-    let covers_course = |&(bottom, top): &(i64, i64)| {
-        bottom <= course_z && top >= course_z + COURSE_STEP
-    };
+    let covers_course =
+        |&(bottom, top): &(i64, i64)| bottom <= course_z && top >= course_z + COURSE_STEP;
     if !beam_ends.values().flatten().any(covers_course) {
         return;
     }
     let mut incidence = BTreeMap::<Point, Vec<(usize, Point, u16)>>::new();
     for (index, edge) in edges.iter().enumerate() {
         if let Ok(axis) = direction(edge.start, edge.end) {
-            incidence.entry(edge.start).or_default().push((index, edge.end, axis));
-            incidence.entry(edge.end).or_default().push((index, edge.start, (axis + 180) % 360));
+            incidence
+                .entry(edge.start)
+                .or_default()
+                .push((index, edge.end, axis));
+            incidence
+                .entry(edge.end)
+                .or_default()
+                .push((index, edge.start, (axis + 180) % 360));
         }
     }
     for (vertex, rays) in incidence {
@@ -507,7 +508,9 @@ fn trim_abutting_stems(
             continue;
         }
         let Some((stem, tip, axis)) = rays.iter().copied().find(|(_, _, axis)| {
-            !rays.iter().any(|(_, _, other)| *other == (axis + 180) % 360)
+            !rays
+                .iter()
+                .any(|(_, _, other)| *other == (axis + 180) % 360)
         }) else {
             continue;
         };
@@ -532,7 +535,10 @@ fn trim_abutting_stems(
             x: (vertex.x as f64 + dx * fraction).round_ties_even() as i64,
             y: (vertex.y as f64 + dy * fraction).round_ties_even() as i64,
         };
-        if !beam_ends.get(&(face, axis)).is_some_and(|ends| ends.iter().any(covers_course)) {
+        if !beam_ends
+            .get(&(face, axis))
+            .is_some_and(|ends| ends.iter().any(covers_course))
+        {
             continue;
         }
 
@@ -559,8 +565,14 @@ pub(crate) fn build_topology_with_abutments(
     let mut beam_ends = BTreeMap::<_, Vec<_>>::new();
     for beam in beams {
         if let Ok(axis) = direction(beam.start, beam.end) {
-            beam_ends.entry((beam.start, axis)).or_default().push((beam.bottom, beam.top));
-            beam_ends.entry((beam.end, (axis + 180) % 360)).or_default().push((beam.bottom, beam.top));
+            beam_ends
+                .entry((beam.start, axis))
+                .or_default()
+                .push((beam.bottom, beam.top));
+            beam_ends
+                .entry((beam.end, (axis + 180) % 360))
+                .or_default()
+                .push((beam.bottom, beam.top));
         }
     }
     let mut splits: BTreeMap<String, BTreeSet<Point>> = building
@@ -630,7 +642,7 @@ pub(crate) fn build_topology_with_abutments(
     ) {
         let first = ceil_div(min_bottom - building.z0, COURSE_STEP);
         let last = floor_div(max_top - 1 - building.z0, COURSE_STEP);
-        if last - first + 1 > MAX_COURSES || first.abs() > 1_000_000 || last.abs() > 1_000_000 {
+        if first.abs() > 1_000_000 || last.abs() > 1_000_000 {
             return Err("число или индекс венцов превышает предел".into());
         }
         for index in first..=last {
@@ -734,7 +746,8 @@ mod tests {
                 wall("through", (0.0, -1280.0), (0.0, 1280.0), 0.0, 126.0),
                 wall("stem", (0.0, 0.0), (1280.0, 0.0), 0.0, 126.0),
             ],
-        }).unwrap();
+        })
+        .unwrap();
         for (x, top, bypasses_stem) in [
             (100.0, 63.0, true),
             (100.01, 63.0, false),
@@ -744,10 +757,17 @@ mod tests {
             let end = |x_mm| RawPoint { x_mm, y_mm: 0.0 };
             let beam = BeamAbutment::new(end(x), end(1100.0), 0.0, top).unwrap();
             let result = build_topology_with_abutments(building.clone(), &[beam]).unwrap();
-            let has_junction = |course: &Course| course.vertices.iter().any(|v| {
-                v.point == (Point { x: 0, y: 0 }) && v.rays.len() == 3
-            });
-            assert_eq!(has_junction(&result.courses[0]), !bypasses_stem, "{x}, {top}");
+            let has_junction = |course: &Course| {
+                course
+                    .vertices
+                    .iter()
+                    .any(|v| v.point == (Point { x: 0, y: 0 }) && v.rays.len() == 3)
+            };
+            assert_eq!(
+                has_junction(&result.courses[0]),
+                !bypasses_stem,
+                "{x}, {top}"
+            );
             assert!(has_junction(&result.courses[1]));
         }
     }

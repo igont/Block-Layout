@@ -17,7 +17,7 @@ fn all_source_dimensions_are_normalized_before_geometry_decisions() {
     raw["model"]["openings"] = json!([{"id":"window","purpose":"window","volume":prism}]);
     let axis = std::f64::consts::FRAC_1_SQRT_2;
     raw["model"]["beams"] = json!([{"id":"beam","start_mm":[0.001,0.001,63.000000000002],
-        "end_mm":[640.001,640.001,63.000000000002],"width_mm":160.000000000002,
+        "end_mm":[0.001,0.001,640.001],"width_mm":160.000000000002,
         "height_mm":315.014,"height_direction":[axis,-axis,0.0]}]);
     let standard = parse_request(&raw.to_string()).unwrap();
     let request = standard.to_layout_request().unwrap();
@@ -40,7 +40,7 @@ fn all_source_dimensions_are_normalized_before_geometry_decisions() {
     );
     assert_eq!(
         (beam.end_xmm, beam.end_ymm, beam.end_zmm),
-        (640.0, 640.0, 63.0)
+        (0.0, 0.0, 640.0)
     );
     assert_eq!(
         (beam.geometry.width_mm, beam.geometry.height_mm),
@@ -113,7 +113,7 @@ fn assert_decimal_dimensions(value: &Value, dimension: bool) {
                 "unexpected dimensional exponent: {text}"
             );
             assert!(
-                text.split('.').nth(1).map_or(true, |s| s.len() <= 2),
+                text.split('.').nth(1).is_none_or(|s| s.len() <= 2),
                 "extra decimals: {text}"
             );
         }

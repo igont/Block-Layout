@@ -3,10 +3,11 @@
 use crate::api::{ApiFailure, LayoutRequest};
 use crate::domain::WallRun;
 pub use crate::lamella_saved::SavedBlock;
+use crate::lamella_saved::SavedGrid;
 use crate::layout::{Block, Profile};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 mod facade;
 use facade::Facade;
@@ -72,6 +73,7 @@ pub struct Lamella {
     pub recess_block_ids: BTreeSet<String>,
 }
 
+#[derive(Default)]
 pub struct LamellaPlan {
     pub lamellas: Vec<Lamella>,
     pub warnings: Vec<ApiFailure>,
@@ -142,9 +144,6 @@ fn course_coverage(
     let sign = facade.side.sign();
     for beam in &request.beams {
         let g = &beam.geometry;
-        if !crate::effective_geometry::horizontal(beam) {
-            continue;
-        }
         let bz = beam.start_zmm + g.height_mm * g.height_direction_z;
         let zlow = beam.start_zmm.min(bz);
         let zhigh = beam.start_zmm.max(bz);
@@ -321,7 +320,7 @@ pub fn calculate(
 pub(crate) fn calculate_from_saved(
     request: &LayoutRequest,
     profile: &Profile,
-    saved: &[SavedBlock],
+    saved: &SavedGrid<'_>,
 ) -> Result<LamellaPlan, ApiFailure> {
     calculate_internal(request, profile, &[], Some(saved))
 }
@@ -331,7 +330,7 @@ fn course_seams(
     course: &crate::domain::Course,
     profile: &Profile,
     blocks: &[Block],
-    saved: Option<&[SavedBlock]>,
+    saved: Option<&SavedGrid<'_>>,
 ) -> Option<Vec<f64>> {
     let (o, u, v, len) = frame(run);
     if let Some(saved) = saved {
@@ -344,8 +343,7 @@ fn course_seams(
             top,
             course.index,
             profile,
-            0.0,
-            len,
+            [0.0, len],
         );
     }
     let mut seams = Vec::new();
@@ -379,15 +377,18 @@ fn calculate_internal(
     request: &LayoutRequest,
     profile: &Profile,
     blocks: &[Block],
-    saved: Option<&[SavedBlock]>,
+    saved: Option<&SavedGrid<'_>>,
 ) -> Result<LamellaPlan, ApiFailure> {
     if request.beams.is_empty() {
-        return Ok(LamellaPlan {
-            lamellas: Vec::new(),
-            warnings: Vec::new(),
-        });
+        return Ok(LamellaPlan::default());
     }
     let mut effective = request.normalized();
+    effective
+        .beams
+        .retain(crate::effective_geometry::horizontal);
+    if effective.beams.is_empty() {
+        return Ok(LamellaPlan::default());
+    }
     crate::effective_geometry::normalize_beams(&mut effective);
     let course_height = profile.index_centimm as f64 / 100.0;
     crate::effective_geometry::normalize_openings(&mut effective, course_height);
@@ -545,21 +546,15 @@ fn calculate_internal(
     })
 }
 
-fn overlaps(
+fn overlaps_in_plane(
     l: &Lamella,
-    center: [f64; 3],
+    center: V,
     axes: ([f64; 3], [f64; 3]),
     length: f64,
     width: f64,
-    height: f64,
 ) -> bool {
-    let lc = l.placement.center_mm;
-    let ll = l.length_mm;
-    let lh = l.height_mm;
-    if (lc[2] - center[2]).abs() >= (lh + height) / 2.0 - EPS {
-        return false;
-    }
-    let delta = V(lc[0] - center[0], lc[1] - center[1]);
+    let [cx, cy, _] = l.placement.center_mm;
+    let delta = V(cx, cy).sub(center);
     let a = V(l.placement.x_axis[0], l.placement.x_axis[1]);
     let b = V(l.placement.y_axis[0], l.placement.y_axis[1]);
     let x = V(axes.0[0], axes.0[1]);
@@ -568,11 +563,20 @@ fn overlaps(
         delta.dot(*axis).abs()
             < (length * x.dot(*axis).abs()
                 + width * y.dot(*axis).abs()
-                + ll * a.dot(*axis).abs()
+                + l.length_mm * a.dot(*axis).abs()
                 + THICKNESS * b.dot(*axis).abs())
                 / 2.0
                 - EPS
     })
+}
+
+fn separated_vertically(
+    lamella_z: f64,
+    lamella_height: f64,
+    block_z: f64,
+    block_height: f64,
+) -> bool {
+    (lamella_z - block_z).abs() >= (lamella_height + block_height) / 2.0 - EPS
 }
 
 /// Physical subtraction is explicit and uses the identical centered frame.
@@ -583,6 +587,22 @@ pub fn add_recesses(
     lamellas: &[Lamella],
     request: &LayoutRequest,
 ) {
+    if lamellas.is_empty() {
+        return;
+    }
+    let mut originals_by_id = HashMap::new();
+    for block in originals {
+        originals_by_id.entry(block.id.as_str()).or_insert(block);
+    }
+    let mut lamellas_by_height: HashMap<_, Vec<_>> = HashMap::new();
+    for (index, lamella) in lamellas.iter().enumerate() {
+        let vertical = (
+            lamella.placement.center_mm[2].to_bits(),
+            lamella.height_mm.to_bits(),
+        );
+        lamellas_by_height.entry(vertical).or_default().push(index);
+    }
+    let mut candidates = Vec::new();
     for block in blocks {
         let p = &block["placement"];
         let array =
@@ -593,46 +613,56 @@ pub fn add_recesses(
         let length = block["length_mm"].as_f64().unwrap_or(0.0);
         let width = block["width_mm"].as_f64().unwrap_or(0.0);
         let height = block["height_mm"].as_f64().unwrap_or(0.0);
-        let center = [
+        let center = V(
             origin[0] + x[0] * length / 2.0,
             origin[1] + x[1] * length / 2.0,
-            origin[2] + height / 2.0,
-        ];
-        let original = originals
-            .iter()
-            .find(|b| Some(b.id.as_str()) == block["id"].as_str());
-        for l in lamellas {
-            let hit = overlaps(l, center, (x, y), length, width, height)
-                || original.is_some_and(|b| {
-                    b.arms.iter().any(|arm| {
-                        let a = point(arm.start);
-                        let e = point(arm.end);
-                        let d = e.sub(a);
-                        let len = d.0.hypot(d.1);
-                        if len < EPS {
-                            return false;
-                        }
-                        let u = d.scale(1.0 / len);
-                        let w = request
-                            .wall_volumes
-                            .iter()
-                            .find(|w| w.guid == arm.wall_id)
-                            .map(|w| w.thickness_mm)
-                            .unwrap_or(width);
-                        overlaps(
-                            l,
-                            [
-                                (a.0 + e.0) / 2.0,
-                                (a.1 + e.1) / 2.0,
-                                b.z_centimm as f64 / 100.0 + height / 2.0,
-                            ],
-                            ([u.0, u.1, 0.0], [-u.1, u.0, 0.0]),
-                            len,
-                            w,
-                            height,
-                        )
-                    })
-                });
+        );
+        let center_z = origin[2] + height / 2.0;
+        let original = block["id"]
+            .as_str()
+            .and_then(|id| originals_by_id.get(id).copied());
+        let arm_z = original
+            .filter(|b| !b.arms.is_empty())
+            .map(|b| b.z_centimm as f64 / 100.0 + height / 2.0);
+        for (&(z, h), indices) in &lamellas_by_height {
+            let (z, h) = (f64::from_bits(z), f64::from_bits(h));
+            let meets_body = !separated_vertically(z, h, center_z, height);
+            let meets_arms = arm_z.is_some_and(|arm_z| !separated_vertically(z, h, arm_z, height));
+            if meets_body || meets_arms {
+                candidates.extend(indices.iter().map(|&index| (index, meets_body, meets_arms)));
+            }
+        }
+        // Keep the original lamella order when a block intersects several height groups.
+        candidates.sort_unstable_by_key(|&(index, _, _)| index);
+        for (index, meets_body, meets_arms) in candidates.drain(..) {
+            let l = &lamellas[index];
+            let hit = meets_body && overlaps_in_plane(l, center, (x, y), length, width)
+                || meets_arms
+                    && original.is_some_and(|b| {
+                        b.arms.iter().any(|arm| {
+                            let a = point(arm.start);
+                            let e = point(arm.end);
+                            let d = e.sub(a);
+                            let len = d.0.hypot(d.1);
+                            if len < EPS {
+                                return false;
+                            }
+                            let u = d.scale(1.0 / len);
+                            let w = request
+                                .wall_volumes
+                                .iter()
+                                .find(|w| w.guid == arm.wall_id)
+                                .map(|w| w.thickness_mm)
+                                .unwrap_or(width);
+                            overlaps_in_plane(
+                                l,
+                                V((a.0 + e.0) / 2.0, (a.1 + e.1) / 2.0),
+                                ([u.0, u.1, 0.0], [-u.1, u.0, 0.0]),
+                                len,
+                                w,
+                            )
+                        })
+                    });
             if hit {
                 if let Some(trims) = block["trims"].as_array_mut() {
                     let trim = json!({"kind":"lamella_recess","lamella_id":l.id,

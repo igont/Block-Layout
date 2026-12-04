@@ -226,7 +226,7 @@ fn short_recess_relations_and_neighbor_clipping_are_order_and_face_invariant() {
     assert_eq!(first["lamellas"], second["lamellas"]);
     assert!(first["lamellas"].as_array().unwrap().iter().all(|l| l
         .get("recess_block_ids")
-        .map_or(true, |ids| ids == &json!(["manual-guid"]))));
+        .is_none_or(|ids| ids == &json!(["manual-guid"]))));
 }
 
 #[test]
@@ -283,26 +283,31 @@ fn beam_cut_ends_do_not_break_bonded_modules_over_half_blocks() {
 
 #[test]
 fn course_without_whole_blocks_uses_bond_from_saved_course_above() {
-    let mut r = request();
-    let mut above = saved(320.0);
-    above.course_index = 1;
-    above.placement.origin_mm[2] = 63.0;
-    for mesh in &mut above.solids {
-        for vertex in &mut mesh.vertices {
-            vertex[2] += 63.0;
-        }
+    for wall_ids in [vec!["wall".into()], vec![]] {
+        let mut r = request();
+        let mut above = saved(320.0);
+        above.course_index = 1;
+        above.placement.origin_mm[2] = 63.0;
+        above.wall_ids = wall_ids;
+        let mut unrelated = saved(420.0);
+        unrelated.id = "unrelated".into();
+        unrelated.wall_ids = vec!["other-wall".into()];
+        let mut off_axis = saved(420.0);
+        off_axis.id = "off-axis".into();
+        off_axis.wall_ids.clear();
+        off_axis.placement.origin_mm[1] = 0.02;
+        r.model.saved_blocks = Some(vec![unrelated, above, off_axis]);
+        let result = lamella_saved::export(&r, &profile()).unwrap();
+        let mut spans: Vec<_> = result["lamellas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["side"] == "left")
+            .map(xbounds)
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(spans, vec![(-96.5, 640.0), (640.0, 1280.0)]);
     }
-    r.model.saved_blocks = Some(vec![above]);
-    let result = lamella_saved::export(&r, &profile()).unwrap();
-    let mut spans: Vec<_> = result["lamellas"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|l| l["side"] == "left")
-        .map(xbounds)
-        .collect();
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    assert_eq!(spans, vec![(-96.5, 640.0), (640.0, 1280.0)]);
 }
 
 #[test]
