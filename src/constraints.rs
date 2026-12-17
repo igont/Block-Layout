@@ -133,6 +133,7 @@ pub struct Constraints {
     pub console_axes: HashMap<String, (RawPoint, RawPoint)>,
     pub masks: Vec<Mask>,
     pub lintel_candidates: Vec<LintelCandidate>,
+    pub opening_layouts: HashMap<String, crate::api::OpeningLayout>,
     pub beam_classifications: Vec<BeamClassification>,
     pub evidence: Vec<ConstraintEvidence>,
     pub beam_cut_policy: BeamCutPolicy,
@@ -999,6 +1000,16 @@ fn overlapping_z(
     clip(&poly, |p| top - z_at(bottom_start, bottom_end, p.t) - EPS)
 }
 
+pub(crate) fn default_lintel_count(width_mm: f64) -> u8 {
+    if width_mm <= 1000.0 + EPS {
+        3
+    } else if width_mm <= 1500.0 + EPS {
+        5
+    } else {
+        0
+    }
+}
+
 /// Создаёт маски пустоты и возможные опоры перемычек перед раскладкой.
 /// `course.z` — низ курса; все высоты входа абсолютные, в мм.
 pub fn build_constraints(
@@ -1296,11 +1307,7 @@ pub fn build_constraints_with_policy(
                 let opening_width = (opening.end.x_mm - opening.start.x_mm)
                     .hypot(opening.end.y_mm - opening.start.y_mm)
                     * SCALE;
-                let row_count = if opening_width <= 100_000.0 + EPS {
-                    3
-                } else {
-                    5
-                };
+                let row_count = default_lintel_count(opening_width / SCALE);
                 let flat_top = (opening.top_start_mm - opening.top_end_mm).abs() <= EPS;
                 if course.z as f64 >= top_centimm
                     && opening_width <= 150_000.0 + EPS

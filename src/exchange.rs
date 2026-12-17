@@ -73,6 +73,8 @@ pub struct WallVolume {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Opening {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<crate::api::OpeningLayout>,
     pub id: String,
     pub purpose: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -185,6 +187,7 @@ impl AxisPrism {
             purpose_type: purpose,
             opening_type: opening.into(),
             is_outside: false,
+            layout: None,
         })
     }
 }
@@ -357,6 +360,22 @@ impl ExchangeRequest {
             };
             let mut volume = opening.volume.convert(&opening.id, 2, purpose)?;
             volume.is_outside = opening.is_outside;
+            if let Some(plan) = &opening.layout {
+                if plan.crown_offset.is_some_and(|v| v > 1)
+                    || plan.height_mm.is_some_and(|v| v <= 0.)
+                    || [plan.left_extension_mm, plan.right_extension_mm]
+                        .into_iter()
+                        .flatten()
+                        .any(|v| v < 0.)
+                {
+                    return Err(error(
+                        "INVALID_OPENING_LAYOUT",
+                        "Некорректные параметры перекрытия проёма",
+                        Some(&opening.id),
+                    ));
+                }
+                volume.layout = Some(plan.clone());
+            }
             openings.push(volume);
         }
         let mut beams = Vec::new();
@@ -508,6 +527,7 @@ pub fn from_layout_request(
                 .into(),
                 wall_ids: None,
                 is_outside: o.is_outside,
+                layout: o.layout.clone(),
                 volume: prism(o),
             })
         })

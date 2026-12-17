@@ -46,6 +46,25 @@ pub struct Volume {
     pub opening_type: String,
     #[serde(default)]
     pub is_outside: bool,
+    #[serde(default)]
+    pub layout: Option<OpeningLayout>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningLayout {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lintel_count: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crown_offset: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beam_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_extension_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub right_extension_mm: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

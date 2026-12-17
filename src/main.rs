@@ -138,7 +138,7 @@ fn run() -> Result<bool, String> {
             fb_layout::code_result::export_codes
         };
         let export_start = std::time::Instant::now();
-        let result = match export(
+        let mut result = match export(
             &standard,
             &request,
             &profile,
@@ -148,6 +148,9 @@ fn run() -> Result<bool, String> {
             Ok(value) => value,
             Err(error) => return publish_failure(&args.result, &standard, &[error]),
         };
+        if !candidate.opening_layouts.is_empty() {
+            result["opening_layouts"] = Value::Array(candidate.opening_layouts);
+        }
         let export_ms = export_start.elapsed().as_millis();
         let publish_start = std::time::Instant::now();
         output::publish_normalized(&args.result, &result)?;

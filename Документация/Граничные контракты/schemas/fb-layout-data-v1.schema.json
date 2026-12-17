@@ -173,6 +173,17 @@
       "properties": {
         "id": {"$ref": "#/$defs/id"}, "purpose": {"enum": ["opening", "window", "door", "partition_opening", "console", "wall_trim"]},
         "is_outside": {"type": "boolean", "default": false},
+        "layout": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "lintel_count": {"type": "integer", "minimum": 0, "maximum": 255},
+            "crown_offset": {"enum": [0,1]},
+            "beam_id": {"$ref": "#/$defs/id"},
+            "height_mm": {"type": "number", "exclusiveMinimum": 0},
+            "left_extension_mm": {"type": "number", "minimum": 0},
+            "right_extension_mm": {"type": "number", "minimum": 0}
+          }
+        },
         "wall_ids": {"$ref": "#/$defs/ids"}, "volume": {"$ref": "#/$defs/axisPrism"}
       }
     },

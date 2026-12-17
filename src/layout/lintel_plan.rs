@@ -351,11 +351,20 @@ pub(super) fn merge(
             .clone();
         first_courses.push(first.course_index);
         let (a, b) = constraints.opening_axis(id).unwrap();
-        let count = if (b.x_mm - a.x_mm).hypot(b.y_mm - a.y_mm) <= 1000. {
-            3
-        } else {
-            5
-        };
+        let count = i64::from(
+            constraints
+                .opening_layouts
+                .get(id)
+                .and_then(|p| p.lintel_count)
+                .unwrap_or_else(|| {
+                    crate::constraints::default_lintel_count(
+                        (b.x_mm - a.x_mm).hypot(b.y_mm - a.y_mm),
+                    )
+                }),
+        );
+        requested
+            .lintel_candidates
+            .retain(|c| &c.opening_id != id || c.course_index < first.course_index + count * 2);
         for layer in 0..count {
             let course = first.course_index + layer * 2;
             if !requested
@@ -401,6 +410,16 @@ pub(super) fn merge(
             .or_default()
             .push(block);
     }
+    let forced: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            constraints
+                .opening_layouts
+                .get(id)
+                .and_then(|p| p.crown_offset)
+                .map(usize::from)
+        })
+        .collect();
     let mut subset = requested.clone();
     let mut rows = Vec::new();
     for candidates in groups {
@@ -416,6 +435,12 @@ pub(super) fn merge(
         let course = candidates[0].course_index;
         subset.lintel_candidates.clone_from(&candidates);
         let variants = std::array::from_fn(|offset| {
+            if openings
+                .iter()
+                .any(|&i| forced[i].is_some_and(|v| v != offset))
+            {
+                return None;
+            }
             if !candidates.iter().all(|c| {
                 lintel_course_has_wall_height(topology, &requested, c, profile, offset as i64)
             }) {
@@ -511,7 +536,7 @@ pub(super) fn merge(
             }
         }
     }
-    let mut offsets = vec![0; ids.len()];
+    let mut offsets: Vec<_> = forced.into_iter().map(Option::unwrap_or_default).collect();
     let mut removed = BTreeSet::new();
     let mut bridges = Vec::new();
     for (row, choice) in rows.iter().zip(&choices) {

@@ -9,6 +9,8 @@ use layout::{Block, Profile};
 #[derive(Debug, serde::Serialize)]
 pub struct CandidateResult {
     pub blocks: Vec<Block>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub opening_layouts: Vec<serde_json::Value>,
     pub diagnostics: Vec<ApiFailure>,
     pub elapsed_ms: u128,
 }
@@ -24,7 +26,12 @@ impl CandidateResult {
     }
 }
 
-fn source_beam_spans_opening(o: &RawOpening, b: &RawBeam, support_mm: f64) -> bool {
+fn source_beam_spans_opening(
+    o: &RawOpening,
+    b: &RawBeam,
+    support_mm: f64,
+    plan: Option<&api::OpeningLayout>,
+) -> bool {
     let dx = o.end.x_mm - o.start.x_mm;
     let dy = o.end.y_mm - o.start.y_mm;
     let width = dx.hypot(dy);
@@ -34,7 +41,11 @@ fn source_beam_spans_opening(o: &RawOpening, b: &RawBeam, support_mm: f64) -> bo
     let (ux, uy) = (dx / width, dy / width);
     let start = (b.start.x_mm - o.start.x_mm) * ux + (b.start.y_mm - o.start.y_mm) * uy;
     let end = (b.end.x_mm - o.start.x_mm) * ux + (b.end.y_mm - o.start.y_mm) * uy;
-    (b.height_mm - 315.0).abs() < 0.01
+    let height = plan
+        .filter(|p| p.beam_id.as_ref() == Some(&b.id))
+        .and_then(|p| p.height_mm)
+        .unwrap_or(315.);
+    (b.height_mm - height).abs() < 0.01
         && (b.bottom_start_mm.min(b.top_start_mm) - o.top_start_mm).abs() < 0.01
         && (b.bottom_end_mm.min(b.top_end_mm) - o.top_end_mm).abs() < 0.01
         && [b.start, b.end]
@@ -48,6 +59,7 @@ pub fn inspect_request(request: &LayoutRequest, profile: &Profile) -> CandidateR
     let started = Instant::now();
     let failure = |diagnostics: Vec<ApiFailure>| CandidateResult {
         blocks: Vec::new(),
+        opening_layouts: Vec::new(),
         diagnostics,
         elapsed_ms: started.elapsed().as_millis(),
     };
@@ -108,13 +120,25 @@ pub fn inspect_request(request: &LayoutRequest, profile: &Profile) -> CandidateR
         }
     };
     add_consoles(request, &topology, &mut constraints);
+    constraints.opening_layouts = request
+        .opening_volumes
+        .iter()
+        .filter_map(|o| o.layout.clone().map(|p| (o.guid.clone(), p)))
+        .collect();
     let beam_spanned: Vec<_> = openings
         .iter()
         .filter(|o| (o.end.x_mm - o.start.x_mm).hypot(o.end.y_mm - o.start.y_mm) <= 1500.0)
         .filter_map(|o| {
             beams
                 .iter()
-                .find(|b| source_beam_spans_opening(o, b, profile.lintel_support_mm))
+                .find(|b| {
+                    source_beam_spans_opening(
+                        o,
+                        b,
+                        profile.lintel_support_mm,
+                        constraints.opening_layouts.get(&o.id),
+                    )
+                })
                 .map(|b| (o.id.clone(), b.id.clone()))
         })
         .collect();
@@ -180,7 +204,7 @@ pub fn inspect_request(request: &LayoutRequest, profile: &Profile) -> CandidateR
     }
     for (opening_id, beam_id) in &beam_spanned {
         let mut note = ApiFailure::new("OPENING_SPANNED_BY_SOURCE_BEAM",
-            "Исходная балка высотой 315 мм перекрывает проём с опиранием с обеих сторон и заменяет обычные перемычки", None);
+            "Исходная балка перекрывает проём с опиранием с обеих сторон и заменяет обычные перемычки", None);
         note.source_ids = vec![opening_id.clone(), beam_id.clone()];
         diagnostics.push(note);
     }
@@ -213,15 +237,20 @@ pub fn inspect_request(request: &LayoutRequest, profile: &Profile) -> CandidateR
             if width <= 1500.0 {
                 return false;
             }
-            !beams
-                .iter()
-                .any(|b| source_beam_spans_opening(o, b, profile.lintel_support_mm))
+            !beams.iter().any(|b| {
+                source_beam_spans_opening(
+                    o,
+                    b,
+                    profile.lintel_support_mm,
+                    constraints.opening_layouts.get(&o.id),
+                )
+            })
         })
         .map(|o| o.id.clone())
         .collect();
     if !wide.is_empty() {
         let mut note = ApiFailure::new("OPENING_SUPPORT_BEAM_REQUIRED",
-            "Для проёма шире 1500 мм нужна переданная балка высотой 315 мм с опиранием; вычет проёма сохранён", None);
+            "Для проёма шире 1500 мм нужна переданная балка заданной высоты с опиранием; вычет проёма сохранён", None);
         note.source_ids = wide;
         diagnostics.push(note);
     }
@@ -268,36 +297,63 @@ pub fn inspect_request(request: &LayoutRequest, profile: &Profile) -> CandidateR
         note.source_ids = removed;
         diagnostics.push(note);
     }
-    for opening in &openings {
-        if beam_spanned.iter().any(|(id, _)| *id == opening.id) {
-            continue;
+    let mut opening_layouts = Vec::new();
+    for volume in &request.opening_volumes {
+        let width = (volume.end_xmm - volume.start_xmm).hypot(volume.end_ymm - volume.start_ymm);
+        let default_count = constraints::default_lintel_count(width);
+        let required = if !effective_geometry::is_fb_opening(volume)
+            || (volume.start_top_zmm - volume.end_top_zmm).abs() > 0.01
+            || default_count == 0
+            || beam_spanned.iter().any(|(id, _)| id == &volume.guid)
+        {
+            0
+        } else {
+            volume
+                .layout
+                .as_ref()
+                .and_then(|plan| plan.lintel_count)
+                .unwrap_or(default_count)
+        };
+        let source = format!("opening:{}", volume.guid);
+        let mut actual = std::collections::BTreeSet::new();
+        let mut valid = std::collections::BTreeSet::new();
+        if required > 0 {
+            for block in blocks.iter().filter(|b| {
+                b.is_bridge
+                    && (b.source_ids.contains(&source) || b.source_ids.contains(&volume.guid))
+            }) {
+                actual.insert(block.course_index);
+                if block.lintel_is_valid() {
+                    valid.insert(block.course_index);
+                }
+            }
         }
-        let width =
-            (opening.end.x_mm - opening.start.x_mm).hypot(opening.end.y_mm - opening.start.y_mm);
-        if width > 1500. || (opening.top_start_mm - opening.top_end_mm).abs() > 0.01 {
-            continue;
+        if volume.layout.is_some() {
+            let first = constraints
+                .lintel_candidates
+                .iter()
+                .filter(|c| c.opening_id == volume.guid)
+                .map(|c| c.course_index)
+                .min();
+            let offset = first
+                .zip(actual.first())
+                .map(|(base, index)| (index - base).rem_euclid(2));
+            opening_layouts.push(
+                serde_json::json!({"id": volume.guid, "lintel_count": required,
+                "selected_offset": offset, "placed_count": actual.len()}),
+            );
         }
-        let required = if width <= 1000. { 3 } else { 5 };
-        let source = format!("opening:{}", opening.id);
-        let available = blocks
-            .iter()
-            .filter(|block| {
-                block.lintel_is_valid()
-                    && (block.source_ids.contains(&source)
-                        || block.source_ids.contains(&opening.id))
-            })
-            .map(|block| block.course_index)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        if available < required {
+        let available = valid.len();
+        if available < usize::from(required) {
             let mut note = ApiFailure::new("LINTEL_ROWS_INCOMPLETE",
                 format!("Для проёма корректны {available} из {required} требуемых рядов перемычек; сохранённые верхние ряды с нарушениями требуют уточнения"),
-                Some(opening.id.clone()));
+                Some(volume.guid.clone()));
             note.source_ids.push(source);
             diagnostics.push(note);
         }
     }
     CandidateResult {
+        opening_layouts,
         blocks,
         diagnostics,
         elapsed_ms: started.elapsed().as_millis(),
@@ -550,6 +606,44 @@ mod opening_tests {
                 "startBottomZmm":0,"endBottomZmm":0,"startTopZmm":63,"endTopZmm":63,"thicknessMm":193,"purposeType":1}],
             "opening_volumes":[{"guid":"opening","startXmm":640,"startYmm":0,"endXmm":960,"endYmm":0,
                 "startBottomZmm":bottom,"endBottomZmm":bottom,"startTopZmm":63,"endTopZmm":63,"openingType":"WINDOW"}],"beams":[]})).unwrap()
+    }
+
+    #[test]
+    fn saved_group_limits_layers_and_locks_the_whole_phase() {
+        let mut r = request(0.);
+        let wall = &mut r.wall_volumes[0];
+        wall.end_xmm = 4480.;
+        wall.start_top_zmm = 1008.;
+        wall.end_top_zmm = 1008.;
+        let opening = &mut r.opening_volumes[0];
+        opening.start_xmm = 1600.;
+        opening.end_xmm = 2240.;
+        opening.start_top_zmm = 126.;
+        opening.end_top_zmm = 126.;
+        let profile =
+            serde_json::from_str(include_str!("../profiles/banya-prototype.json")).unwrap();
+        for offset in [0, 1] {
+            r.opening_volumes[0].layout = Some(api::OpeningLayout {
+                lintel_count: Some(2),
+                crown_offset: Some(offset),
+                ..Default::default()
+            });
+            let result = inspect_request(&r, &profile);
+            let courses: Vec<_> = result
+                .blocks
+                .iter()
+                .filter(|b| b.is_bridge)
+                .map(|b| b.course_index)
+                .collect();
+            assert_eq!(
+                courses,
+                vec![2 + i64::from(offset), 4 + i64::from(offset)],
+                "{:?}",
+                result.diagnostics
+            );
+            assert_eq!(result.opening_layouts[0]["selected_offset"], offset);
+            assert_eq!(result.opening_layouts[0]["placed_count"], 2);
+        }
     }
 
     #[test]

@@ -60,7 +60,20 @@ pub(crate) fn beam_abutments(request: &LayoutRequest) -> Vec<BeamAbutment> {
 /// SUP's axis is the lower face for +Z and the upper face for -Z.
 pub fn normalize_beams(request: &mut LayoutRequest) -> Vec<Value> {
     let mut adjustments = Vec::new();
+    let explicit: std::collections::HashSet<_> = request
+        .opening_volumes
+        .iter()
+        .filter_map(|o| o.layout.as_ref())
+        .filter(|p| {
+            p.height_mm
+                .is_some_and(|height| crate::precision::mm(height) == 320.)
+        })
+        .filter_map(|p| p.beam_id.as_deref())
+        .collect();
     for beam in &mut request.beams {
+        if explicit.contains(beam.guid.as_str()) {
+            continue;
+        }
         if !horizontal(beam) || (beam.geometry.height_mm * 100.0).round() != 32_000.0 {
             continue;
         }

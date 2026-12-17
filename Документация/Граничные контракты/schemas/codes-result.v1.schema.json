@@ -16,6 +16,16 @@
     "catalog": {"$ref": "#/$defs/versionedRef"},
     "scope": {"$ref": "#/$defs/scope"},
     "blocks": {"type": "array", "items": {"$ref": "#/$defs/block"}},
+    "opening_layouts": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "lintel_count", "placed_count", "selected_offset"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "lintel_count": {"type": "integer", "minimum": 0},
+        "placed_count": {"type": "integer", "minimum": 0},
+        "selected_offset": {"enum": [null,0,1]}
+      }
+    }},
     "lamellas": {"type": "array", "items": {"$ref": "#/$defs/lamella"}, "description": "Отдельные физические ламели с центром в собственном теле. Новый производитель всегда передаёт массив; пустой массив очищает предыдущую раскладку ламелей."},
     "warnings": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}},
     "beam_adjustments": {"type": "array", "items": {"$ref": "#/$defs/beamSectionReplacement"}}
